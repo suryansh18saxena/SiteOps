@@ -1,0 +1,127 @@
+@import "tailwindcss";
+
+/*
+ * SiteOps is a dark-first ops console. Chart/series colors come from the
+ * validated dataviz reference palette (dark steps, checked against --surface).
+ */
+:root {
+  color-scheme: dark;
+
+  --page: #0d0d0d;
+  --surface: #161615;
+  --surface-2: #1d1d1b;
+  --surface-3: #262624;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+
+  --fg: #f0efec;
+  --fg-2: #c3c2b7;
+  --muted: #898781;
+
+  --accent: #3987e5;
+  --accent-strong: #2a78d6;
+
+  --good: #0ca30c;
+  --warning: #fab219;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+
+  --grid: #2c2c2a;
+  --axis: #383835;
+
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-6: #0ca30c;
+  --series-7: #9085e9;
+  --series-8: #e66767;
+
+  /* Older components are written against these two names. */
+  --background: var(--page);
+  --foreground: var(--fg);
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  background: var(--page);
+  color: var(--fg);
+}
+
+body {
+  font-family: var(--font-geist-sans), system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-feature-settings: "tnum" 1, "cv11" 1;
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: rgba(57, 135, 229, 0.35);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-3) transparent;
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* ---- dashboard grid -------------------------------------------------- */
+
+.react-grid-item.react-grid-placeholder {
+  background: var(--accent);
+  opacity: 0.12;
+  border-radius: 12px;
+}
+
+.react-grid-item > .react-resizable-handle::after {
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+}
+
+.react-grid-item.react-draggable-dragging > * {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.grid-static .react-grid-item {
+  transition: none;
+}
+
+/* ---- recharts -------------------------------------------------------- */
+
+.recharts-wrapper,
+.recharts-surface {
+  outline: none;
+}
+
+.recharts-cartesian-axis-tick-value {
+  fill: var(--muted);
+  font-size: 11px;
+}

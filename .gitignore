@@ -1,0 +1,18 @@
+backend/venv/
+backend/**/__pycache__/
+backend/**/migrations/__pycache__/
+backend/db.sqlite3
+backend/.env
+agent/venv/
+agent/**/__pycache__/
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+.DS_Store
+*.pyc
+
+# production secrets and build output
+.env
+backend/staticfiles/
+backend/.pytest_cache/
+frontend/tsconfig.tsbuildinfo

@@ -1,0 +1,39 @@
+# Reverse proxy for SiteOps: one public origin, automatic HTTPS (Let's Encrypt).
+# SITEOPS_DOMAIN must resolve to this host and ports 80/443 must be reachable.
+{
+	email {$ACME_EMAIL}
+}
+
+{$SITEOPS_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# API, agent + browser WebSockets, Django admin, agent installer, health probe.
+	@backend path /api/* /ws/* /admin /admin/* /install.sh /agent/* /healthz
+	handle @backend {
+		reverse_proxy backend:8000
+	}
+
+	# Django admin's static files (collected by the backend container at start-up).
+	handle_path /static/* {
+		root * /srv/static
+		file_server
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

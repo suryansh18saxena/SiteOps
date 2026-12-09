@@ -1,0 +1,122 @@
+# Production stack. Configure .env first (copy .env.example), then:
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml exec backend python manage.py createsuperuser
+# See DEPLOYMENT.md.
+
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  image: siteops-backend:${SITEOPS_VERSION:-latest}
+  restart: unless-stopped
+  environment: &backend-env
+    SITEOPS_ENV: production
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env}
+    DJANGO_ALLOWED_HOSTS: ${SITEOPS_DOMAIN:?set SITEOPS_DOMAIN in .env}
+    SITEOPS_PUBLIC_URL: https://${SITEOPS_DOMAIN}
+    POSTGRES_HOST: postgres
+    POSTGRES_DB: siteops
+    POSTGRES_USER: siteops
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    REDIS_URL: redis://redis:6379/0
+    WEBPUSH_VAPID_PUBLIC_KEY: ${WEBPUSH_VAPID_PUBLIC_KEY:-}
+    WEBPUSH_VAPID_PRIVATE_KEY: ${WEBPUSH_VAPID_PRIVATE_KEY:-}
+    WEBPUSH_VAPID_ADMIN_EMAIL: ${WEBPUSH_VAPID_ADMIN_EMAIL:-admin@example.com}
+    METRICS_RETENTION_DAYS: ${METRICS_RETENTION_DAYS:-7}
+    SITEOPS_LOG_LEVEL: ${SITEOPS_LOG_LEVEL:-INFO}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: siteops
+      POSTGRES_USER: siteops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U siteops -d siteops"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Broker + channel layer + throttle counters: nothing here needs to survive a restart.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging: *logging
+
+  # The ASGI server: HTTP API plus agent/browser WebSockets. Keep this at ONE replica:
+  # agent connections live in this process's memory (see backend/docker-entrypoint.sh).
+  backend:
+    <<: *backend
+    command: ["web"]
+    volumes:
+      - static_files:/app/staticfiles
+    healthcheck:
+      test: ["CMD", "python", "/app/backend/healthcheck.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  worker:
+    <<: *backend
+    command: ["worker"]
+
+  beat:
+    <<: *backend
+    command: ["beat"]
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_BASE: ""
+    image: siteops-frontend:${SITEOPS_VERSION:-latest}
+    restart: unless-stopped
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITEOPS_DOMAIN: ${SITEOPS_DOMAIN:?set SITEOPS_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - static_files:/srv/static:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+      - frontend
+    logging: *logging
+
+volumes:
+  pg_data:
+  static_files:
+  caddy_data:
+  caddy_config:
