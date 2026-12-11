@@ -1,0 +1,10 @@
+# Test and CI tooling (not installed in the production image).
+-r requirements.txt
+
+iniconfig==2.3.1
+model-bakery==1.24.2
+pluggy==1.7.0
+pytest==9.2.0
+pytest-django==4.14.0
+ruff==0.17.7
+pip-audit==2.10.1

@@ -32,13 +32,10 @@ http_ece==1.2.1
 hyperlink==21.0.0
 idna==3.20
 Incremental==24.11.0
-iniconfig==2.3.1
 kombu==5.7.0
-model-bakery==1.24.2
 msgpack==1.2.4
 multidict==7.2.1
 packaging==26.3
-pluggy==1.7.0
 prompt_toolkit==3.0.53
 propcache==0.5.4
 psutil==7.2.2
@@ -47,8 +44,6 @@ py-vapid==1.9.6
 pycparser==3.12
 Pygments==2.21.0
 pyOpenSSL==26.4.0
-pytest==9.2.0
-pytest-django==4.14.0
 python-dateutil==2.9.0.post0
 pywebpush==2.5.0
 qrcode==8.2
