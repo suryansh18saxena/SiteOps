@@ -1,0 +1,7 @@
+# Lint rules enforced by CI (`ruff check .`): syntax errors and pyflakes
+# (undefined names, unused imports/variables, redefinitions).
+target-version = "py310"
+extend-exclude = ["**/venv", "**/migrations", "**/node_modules"]
+
+[lint]
+select = ["E9", "F"]
