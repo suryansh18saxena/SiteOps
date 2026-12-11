@@ -292,6 +292,12 @@ if PRODUCTION:
     SECURE_HSTS_SECONDS = int(os.environ.get("SITEOPS_HSTS_SECONDS", str(60 * 60 * 24 * 365)))
     SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("SITEOPS_HSTS_INCLUDE_SUBDOMAINS", False)
 
+# `manage.py check --deploy` warnings that are handled elsewhere, so CI can fail on any
+# other warning: W008 -- Caddy redirects HTTP to HTTPS before Django sees the request;
+# W005/W021 -- HSTS for subdomains / preload-list submission is the operator's choice
+# (SITEOPS_HSTS_INCLUDE_SUBDOMAINS), not a safe default for someone else's domain.
+SILENCED_SYSTEM_CHECKS = ["security.W008", "security.W005", "security.W021"]
+
 # Request bodies are small JSON documents; cap them well below Django's default.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
 

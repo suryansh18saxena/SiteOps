@@ -1,0 +1,161 @@
+# Deploys a published SiteOps version to a server over SSH.
+#
+# Called by ci-cd.yml after images are published, or run by hand from the Actions tab
+# ("Run workflow") to deploy any published version -- which is also how to roll back:
+# pick the environment and enter the previous version (e.g. 1.3.2 or sha-3f2a9c1).
+#
+# Per GitHub environment ("staging", "production"), see CICD.md:
+#   variables: DEPLOY_HOST, DEPLOY_USER, DEPLOY_PATH (default /opt/siteops),
+#              DEPLOY_PORT (default 22), SITEOPS_DOMAIN
+#   secrets:   DEPLOY_SSH_KEY (private key), DEPLOY_KNOWN_HOSTS (ssh-keyscan output)
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Where to deploy
+        required: true
+        type: environment
+      version:
+        description: Published version to deploy (e.g. 1.4.0 or sha-3f2a9c1). An older version = rollback.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    name: ${{ inputs.version }} → ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.SITEOPS_DOMAIN && format('https://{0}', vars.SITEOPS_DOMAIN) || '' }}
+    # Never two deploys to the same environment at once; a queued one waits.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ inputs.version }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/siteops' }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      SITEOPS_DOMAIN: ${{ vars.SITEOPS_DOMAIN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check configuration
+        env:
+          HAS_KEY: ${{ secrets.DEPLOY_SSH_KEY != '' }}
+          HAS_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS != '' }}
+        run: |
+          missing=()
+          [ -n "$DEPLOY_HOST" ] || missing+=("variable DEPLOY_HOST")
+          [ -n "$DEPLOY_USER" ] || missing+=("variable DEPLOY_USER")
+          [ -n "$SITEOPS_DOMAIN" ] || missing+=("variable SITEOPS_DOMAIN")
+          [ "$HAS_KEY" = "true" ] || missing+=("secret DEPLOY_SSH_KEY")
+          [ "$HAS_KNOWN_HOSTS" = "true" ] || missing+=("secret DEPLOY_KNOWN_HOSTS")
+          if [ ${#missing[@]} -gt 0 ]; then
+            printf '::error::environment is missing: %s\n' "${missing[@]}"
+            exit 1
+          fi
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::invalid version: $VERSION"; exit 1; }
+          [[ "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::DEPLOY_PATH must be an absolute path"; exit 1; }
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "BACKEND_IMAGE=ghcr.io/${owner}/siteops-backend" >> "$GITHUB_ENV"
+          echo "FRONTEND_IMAGE=ghcr.io/${owner}/siteops-frontend" >> "$GITHUB_ENV"
+
+      - name: Images for this version exist
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for image in "$BACKEND_IMAGE" "$FRONTEND_IMAGE"; do
+            docker manifest inspect "$image:$VERSION" > /dev/null \
+              || { echo "::error::$image:$VERSION was not found -- was it published?"; exit 1; }
+          done
+          docker logout ghcr.io
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host siteops-target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port $DEPLOY_PORT
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 15
+          EOF
+          ssh siteops-target 'docker compose version'
+
+      - name: Copy compose file, proxy config and deploy script
+        # Values are expanded on the runner on purpose (all validated above).
+        run: |
+          # shellcheck disable=SC2029
+          tar czf - docker-compose.prod.yml deploy/Caddyfile deploy/deploy.sh \
+            | ssh siteops-target "mkdir -p '$DEPLOY_PATH' && tar xzf - -C '$DEPLOY_PATH' && chmod +x '$DEPLOY_PATH/deploy/deploy.sh'"
+
+      - name: Deploy (backup → pull → start → health checks → automatic rollback on failure)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # shellcheck disable=SC2029
+          # The job token is only valid while this job runs; the server logs out again below.
+          echo "$GHCR_TOKEN" | ssh siteops-target "docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin" > /dev/null
+          # shellcheck disable=SC2029
+          ssh siteops-target \
+            "cd '$DEPLOY_PATH' && SITEOPS_BACKEND_IMAGE='$BACKEND_IMAGE' SITEOPS_FRONTEND_IMAGE='$FRONTEND_IMAGE' deploy/deploy.sh '$VERSION'"
+
+      - name: Log the server out of the registry
+        if: always()
+        run: ssh siteops-target 'docker logout ghcr.io' || true
+
+      - name: Public health check
+        run: |
+          for attempt in $(seq 1 20); do
+            if body="$(curl -fsS --max-time 10 "https://$SITEOPS_DOMAIN/healthz")"; then
+              echo "$body"
+              exit 0
+            fi
+            echo "attempt $attempt: not healthy yet"
+            sleep 6
+          done
+          echo "::error::https://$SITEOPS_DOMAIN/healthz did not report healthy"
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Deploy ${VERSION} → ${{ inputs.environment }}: ${{ job.status }}"
+            echo "Host: \`$DEPLOY_HOST\` · URL: https://$SITEOPS_DOMAIN"
+            echo "Roll back: run the **Deploy** workflow with the previous version, or \`deploy/deploy.sh --rollback\` on the server."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

@@ -1,0 +1,379 @@
+# SiteOps CI/CD pipeline.
+#
+#   pull request ──► lint + tests (backend on PostgreSQL, agent, frontend) ──► build images
+#                    ──► end-to-end test of the production stack (nothing is published)
+#   push to master ─► same ──► publish images to GHCR (sha-<commit>, master)
+#                    ──► deploy to staging (if the "staging" environment is set up)
+#   tag v1.2.3 ────► same ──► publish images (1.2.3, 1.2, latest) ──► GitHub release
+#                    ──► deploy to production (after approval, if required reviewers are set)
+#
+# Set-up (environments, secrets, server) is described in CICD.md.
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Superseded PR runs are cancelled; runs on master and tags always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "22"
+  DOCKER_METADATA_SHORT_SHA_LENGTH: "7"
+
+jobs:
+  # ── static checks ──────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint (Python, shell, workflows, compose)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Ruff (pyflakes + syntax)
+        run: |
+          pip install "$(grep '^ruff==' backend/requirements-dev.txt)"
+          ruff check --output-format github .
+      - name: ShellCheck
+        run: shellcheck --severity=warning agent/install.sh backend/docker-entrypoint.sh deploy/deploy.sh scripts/ci/e2e.sh
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - name: Production compose file is valid
+        run: |
+          DJANGO_SECRET_KEY=x POSTGRES_PASSWORD=x SITEOPS_DOMAIN=ci.example.com ACME_EMAIL=ci@example.com \
+            docker compose -f docker-compose.prod.yml config --quiet
+
+  # ── control plane ──────────────────────────────────────────────────────────────────
+  backend:
+    name: Backend (tests on PostgreSQL, migrations, deploy checks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: siteops
+          POSTGRES_USER: siteops
+          POSTGRES_PASSWORD: ci-postgres-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U siteops -d siteops"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PASSWORD: ci-postgres-password
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Every model change has a migration
+        run: python manage.py makemigrations --check --dry-run
+      - name: Migrations apply cleanly on PostgreSQL
+        run: python manage.py migrate --noinput
+      - name: Django deployment checks (production settings)
+        env:
+          SITEOPS_ENV: production
+          DJANGO_ALLOWED_HOSTS: ci.example.com
+          SITEOPS_PUBLIC_URL: https://ci.example.com
+        run: |
+          DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(64))')" \
+            python manage.py check --deploy --fail-level WARNING
+      - name: Tests (PostgreSQL)
+        env:
+          SITEOPS_TEST_DATABASE: postgres
+        run: pytest -q -p no:cacheprovider --durations=10 --junitxml=../reports/backend-junit.xml
+      - name: Known vulnerabilities in Python dependencies
+        run: pip-audit --strict --progress-spinner off -r requirements.txt
+      - name: Upload test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-junit
+          path: reports/backend-junit.xml
+          retention-days: 14
+
+  # ── server agent ───────────────────────────────────────────────────────────────────
+  agent:
+    name: Agent (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest Python on supported server distros (Ubuntu 22.04) and the newest.
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: agent/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt "$(grep '^pytest==' ../backend/requirements-dev.txt)"
+      - name: Tests
+        run: python -m pytest -q -p no:cacheprovider
+
+  # ── web app ────────────────────────────────────────────────────────────────────────
+  frontend:
+    name: Frontend (types, lint, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npx eslint --max-warnings 0
+      - name: Known vulnerabilities in runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - name: Production build
+        env:
+          NEXT_PUBLIC_API_BASE: ""
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
+  # ── images: build, test the whole stack end to end, then publish ────────────────────
+  images:
+    name: Build images + end-to-end test${{ github.event_name != 'pull_request' && ' + publish' || '' }}
+    needs: [lint, backend, agent, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.vars.outputs.version }}
+      backend_image: ${{ steps.vars.outputs.backend_image }}
+      frontend_image: ${{ steps.vars.outputs.frontend_image }}
+      published: ${{ steps.vars.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image names and version
+        id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"   # registry paths must be lowercase
+          echo "backend_image=ghcr.io/${owner}/siteops-backend" >> "$GITHUB_OUTPUT"
+          echo "frontend_image=ghcr.io/${owner}/siteops-frontend" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+          # Publish from master and release tags only; never from pull requests.
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tags and labels (backend)
+        id: meta-backend
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.vars.outputs.backend_image }}
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          labels: |
+            org.opencontainers.image.title=SiteOps control plane
+            org.opencontainers.image.description=SiteOps API, WebSocket hub and background workers
+      - name: Tags and labels (frontend)
+        id: meta-frontend
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.vars.outputs.frontend_image }}
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          labels: |
+            org.opencontainers.image.title=SiteOps web app
+            org.opencontainers.image.description=SiteOps Next.js web app
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # 1. Build into the local Docker engine so the exact images can be tested.
+      - name: Build backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: backend/Dockerfile
+          load: true
+          tags: siteops-backend:ci
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+      - name: Build frontend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          load: true
+          tags: siteops-frontend:ci
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+
+      # 2. Run the production compose stack from those images and drive it like a user
+      #    and a real server would (HTTPS through Caddy, login, CSRF, agent enrollment).
+      - name: End-to-end test of the production stack
+        env:
+          SITEOPS_BACKEND_IMAGE: siteops-backend
+          SITEOPS_FRONTEND_IMAGE: siteops-frontend
+          SITEOPS_VERSION: ci
+        run: scripts/ci/e2e.sh
+
+      # 3. Publish. The builds below are served entirely from the cache filled above, so
+      #    the pushed images are the ones that were just tested, now with SBOM + provenance.
+      - name: Log in to GitHub Container Registry
+        if: steps.vars.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish backend image
+        if: steps.vars.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          provenance: mode=max
+          sbom: true
+      - name: Publish frontend image
+        if: steps.vars.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          provenance: mode=max
+          sbom: true
+
+      - name: Summary
+        env:
+          PUBLISH: ${{ steps.vars.outputs.publish }}
+          VERSION: ${{ steps.vars.outputs.version }}
+          BACKEND_TAGS: ${{ steps.meta-backend.outputs.tags }}
+          FRONTEND_TAGS: ${{ steps.meta-frontend.outputs.tags }}
+        run: |
+          {
+            echo "### Images"
+            if [ "$PUBLISH" = "true" ]; then
+              echo "Published version \`$VERSION\`:"
+              echo '```'
+              echo "$BACKEND_TAGS"
+              echo "$FRONTEND_TAGS"
+              echo '```'
+            else
+              echo "Built and tested; not published (pull request)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── release notes for version tags ─────────────────────────────────────────────────
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create release with generated notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.images.outputs.version }}
+          BACKEND_IMAGE: ${{ needs.images.outputs.backend_image }}
+          FRONTEND_IMAGE: ${{ needs.images.outputs.frontend_image }}
+        run: |
+          # shellcheck disable=SC2016  # the backticks are Markdown, not command substitution
+          notes="$(printf 'Images:\n\n```\n%s:%s\n%s:%s\n```\n\nUpgrade a self-managed install with `deploy/deploy.sh %s` (see CICD.md).' \
+            "$BACKEND_IMAGE" "$VERSION" "$FRONTEND_IMAGE" "$VERSION" "$VERSION")"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "SiteOps $VERSION" --generate-notes --notes "$notes"
+
+  # ── continuous deployment ──────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to staging
+    # Every push to master, once the "staging" environment is configured (CICD.md).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.STAGING_ENABLED == 'true'
+    needs: images
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      version: ${{ needs.images.outputs.version }}
+    secrets: inherit
+
+  deploy-production:
+    name: Deploy to production
+    # Release tags only. Add required reviewers to the "production" environment to make
+    # this wait for a manual approval.
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PRODUCTION_ENABLED == 'true'
+    needs: images
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      version: ${{ needs.images.outputs.version }}
+    secrets: inherit
