@@ -4,6 +4,8 @@ SQLite database instead of the shared Postgres dev DB — this lets every featur
 test suite run concurrently without fighting over a shared test database.
 """
 
+import os
+
 from .settings import *  # noqa: F401,F403
 
 DATABASES = {
@@ -12,6 +14,20 @@ DATABASES = {
         "NAME": ":memory:",
     }
 }
+
+# CI also runs the suite against PostgreSQL (the production database), which catches
+# what SQLite lets through: constraint behaviour, ordering, JSON/UUID handling.
+if os.environ.get("SITEOPS_TEST_DATABASE") == "postgres":
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.environ.get("POSTGRES_DB", "siteops"),
+            "USER": os.environ.get("POSTGRES_USER", "siteops"),
+            "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
+            "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
+            "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+        }
+    }
 
 CHANNEL_LAYERS = {
     "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"},

@@ -31,7 +31,9 @@ def make_communicator(server_id, container, user):
     return communicator
 
 
-@pytest.mark.django_db
+# transaction=True: database_sync_to_async closes "old" connections, which on PostgreSQL
+# would close the connection held open by a per-test transaction.
+@pytest.mark.django_db(transaction=True)
 class TestLogConsumer:
     def _make_user(self):
         return baker.make("accounts.User")
