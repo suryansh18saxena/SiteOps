@@ -60,10 +60,24 @@ Open alerts are always listed on the **Alerts** page, with or without push.
 
 ## Upgrading
 
+If this install builds its own images:
+
 ```bash
 git pull
 docker compose -f docker-compose.prod.yml up -d --build
 ```
+
+If it runs released images from the registry (set `SITEOPS_BACKEND_IMAGE` and
+`SITEOPS_FRONTEND_IMAGE` in `.env`), use the deploy script. It backs up the database,
+pulls the version, waits for every health check and starts the previous version again
+if the new one does not come up:
+
+```bash
+deploy/deploy.sh 1.4.0        # upgrade to a released version
+deploy/deploy.sh --rollback   # back to the version before the current one
+```
+
+The CI/CD pipeline runs the same script over SSH; see [CICD.md](CICD.md).
 
 Database migrations run automatically when `backend` starts. Agents reconnect on
 their own within a minute.
