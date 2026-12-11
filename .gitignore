@@ -16,3 +16,8 @@ frontend/.env.local
 backend/staticfiles/
 backend/.pytest_cache/
 frontend/tsconfig.tsbuildinfo
+
+# deploy runtime state (server side)
+deploy/history.log
+deploy/.deploy.lock
+backups/
