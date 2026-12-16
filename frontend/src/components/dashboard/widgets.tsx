@@ -465,7 +465,7 @@ function SiteBoard({ config, ctx }: { config: SitesConfig; ctx: WidgetCtx }) {
   if (!ctx.fleet) return <Loading />;
   const sites = allSites(ctx.fleet).filter((s) => !config.server || s.server.id === config.server);
   if (!sites.length)
-    return <WidgetEmpty>No sites discovered yet. Label a container with siteops.managed=true.</WidgetEmpty>;
+    return <WidgetEmpty>No running containers on your connected servers yet.</WidgetEmpty>;
   const order = { unhealthy: 0, inactive: 1, starting: 2, active: 3 } as Record<string, number>;
   sites.sort((a, b) => (order[siteState(a)] ?? 9) - (order[siteState(b)] ?? 9) || siteName(a).localeCompare(siteName(b)));
   return (

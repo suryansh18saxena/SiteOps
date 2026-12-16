@@ -172,6 +172,41 @@ def main() -> int:
         agent_url = agent_base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
         agent_url += created["agent_ws_path"]
 
+        # An app that was running before SiteOps came along: no labels, nothing prepared.
+        app_name = f"{args.agent_name}-existing-app"
+
+        def start_existing_app():
+            result = subprocess.run(
+                ["docker", "run", "-d", "--name", app_name, "--restart", "unless-stopped", args.agent_image,
+                 "python", "-c", "import time; time.sleep(3600)"],
+                capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                raise SmokeFailure(f"docker run failed: {result.stderr.strip()}")
+
+        def started_at():
+            cmd = ["docker", "inspect", "--format", "{{.State.StartedAt}}", app_name]
+            return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+        def existing_app_discovered():
+            deadline = time.monotonic() + 30
+            names: list = []
+            while time.monotonic() < deadline:
+                fleet = client.json("GET", "/api/sites/dashboard/")["servers"]
+                sites = next(s["sites"] for s in fleet if s["id"] == server_id)
+                names = [s["container_name"] for s in sites if s["status"] == "active"]
+                if app_name in names:
+                    return len(names)
+                time.sleep(1)
+            raise SmokeFailure(f"{app_name} not discovered, got {names}")
+
+        def existing_app_restarts():
+            before = started_at()
+            client.json("POST", "/api/accounts/reauth/", {"password": password}, expect=204)
+            result = client.json("POST", "/api/actions/restart/", {"server_id": server_id, "container": app_name})
+            if not result.get("ok") or started_at() == before:
+                raise SmokeFailure(f"not restarted: {result}")
+
         def start_agent():
             cmd = [
                 "docker", "run", "-d", "--name", args.agent_name,
@@ -205,9 +240,16 @@ def main() -> int:
             logs = subprocess.run(["docker", "logs", "--tail", "40", args.agent_name], capture_output=True, text=True)
             raise SmokeFailure(f"agent did not come online: {server}\n{logs.stdout}{logs.stderr}")
 
+        check("start an unlabelled app before the agent", start_existing_app)
+        app_started = started_at()
         check("start agent container", start_agent)
         server = check("agent enrolled over WebSocket and sent metrics", agent_online)
         print(f"      hostname={server.get('hostname')} metrics={sorted(server['last_metrics'])[:6]}", flush=True)
+        found = check("unlabelled app discovered on its own", existing_app_discovered)
+        print(f"      {found} running container(s) discovered", flush=True)
+        if started_at() != app_started:
+            raise SmokeFailure("enrolling the agent restarted a running container")
+        check("restart action works on it", existing_app_restarts)
 
     # -- logout ------------------------------------------------------------------------
     def logout():

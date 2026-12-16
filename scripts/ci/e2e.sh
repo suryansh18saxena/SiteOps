@@ -52,7 +52,7 @@ cleanup() {
         echo "E2E_KEEP=1: stack left running (project ${PROJECT}, env ${WORK}/.env)"
         return
     fi
-    docker rm -f "${AGENT_NAME}" >/dev/null 2>&1 || true
+    docker rm -f "${AGENT_NAME}" "${AGENT_NAME}-existing-app" >/dev/null 2>&1 || true
     compose down -v --remove-orphans >/dev/null 2>&1 || true
     rm -rf "${WORK}"
 }

@@ -6,8 +6,9 @@ Runs on each managed server. Connects *out* to the control plane over a WebSocke
 
   - sends a ``heartbeat`` with host metrics (psutil) and per-container metrics
     (docker one-shot stats) every ~15s
-  - watches the local Docker event stream and reports start/stop/die events for
-    containers labelled ``siteops.managed=true`` as ``docker_event`` messages
+  - reports every running container, then start/stop/die events from the local
+    Docker event stream, as ``docker_event`` messages. Nothing has to be changed on
+    the containers; ``siteops.managed=false`` hides one from SiteOps
   - executes the allowlisted commands the control plane sends and answers each
     with a ``command_result`` echoing the ``request_id``
 
@@ -37,11 +38,12 @@ Configuration (environment variables, all optional except the URL and one token)
     SITEOPS_STATE_DIR           where the auth token is persisted
                                 (default /var/lib/siteops-agent)
     SITEOPS_HEARTBEAT_INTERVAL  seconds between heartbeats (default 15)
-    SITEOPS_MANAGED_ONLY        "1" (default) = only act on (and report heartbeat
-                                metrics for) containers / compose projects
-                                labelled siteops.managed=true
-    SITEOPS_NGINX_CONTAINER     if set, nginx_reload runs inside this container
-                                instead of on the host
+    SITEOPS_MANAGED_ONLY        "0" (default) = report and act on every container
+                                except those labelled siteops.managed=false;
+                                "1" = only containers / compose projects labelled
+                                siteops.managed=true
+    SITEOPS_NGINX_CONTAINER     run nginx_reload inside this container. Default: the
+                                nginx container publishing port 80/443, else the host
     SITEOPS_TERMINAL_ENABLED    "0" disables the emergency terminal entirely
     SITEOPS_TERMINAL_SHELL      shell for the emergency terminal (default: bash/sh)
     SITEOPS_LOG_FOLLOW_SECONDS  how long a live log tail keeps streaming after the
@@ -55,6 +57,7 @@ token (``payload.token_type == "enrollment"``). If the control plane answers wit
 Rollback convention: ``rollback`` re-runs ``docker compose pull`` + ``up -d`` for
 the project with ``SITEOPS_TAG``, ``IMAGE_TAG`` and ``TAG`` set to ``target_tag``, so
 the compose file should reference its image as e.g. ``image: app:${IMAGE_TAG:-latest}``.
+A project whose images don't use the tag is refused rather than reported as rolled back.
 """
 
 from __future__ import annotations
@@ -83,12 +86,20 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 logger = logging.getLogger("siteops.agent")
 
 MANAGED_LABEL = "siteops.managed"
 DOCKER_EVENTS = ("start", "stop", "die")
+# Labels sent to the control plane. Others stay on the server: on containers that were
+# never set up for SiteOps they can hold anything (Traefik password hashes, for one).
+REPORTED_LABEL_PREFIXES = ("siteops.", "com.docker.compose.")
+# `docker compose run` containers: one-off tasks, never a site.
+ONEOFF_LABEL = "com.docker.compose.oneoff"
+# A new container without an "always"/"unless-stopped" restart policy is reported once it
+# has run this long, so migrations and other short jobs don't show up as crashed sites.
+START_SETTLE_SECONDS = 30.0
 
 # The only message types the control plane may send that cause the agent to act.
 COMMAND_TYPES = (
@@ -107,6 +118,8 @@ CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 COMPOSE_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Compose: `The \"FOO\" variable is not set. Defaulting to a blank string.`
+UNSET_VARIABLE_RE = re.compile(r'The \\?"?([A-Za-z_][A-Za-z0-9_]*)\\?"? variable is not set')
 
 # Attributes Docker puts next to the labels in an event's Actor.Attributes.
 _NON_LABEL_ATTRIBUTES = frozenset(
@@ -180,7 +193,7 @@ class Config:
     heartbeat_interval: float = 15.0
     backoff_initial: float = 1.0
     backoff_max: float = 60.0
-    managed_only: bool = True
+    managed_only: bool = False
     nginx_container: str = ""
     terminal_enabled: bool = True
     terminal_shell: str = ""
@@ -200,7 +213,7 @@ class Config:
             auth_token=os.environ.get("SITEOPS_AUTH_TOKEN", ""),
             state_dir=args.state_dir,
             heartbeat_interval=_env_float("SITEOPS_HEARTBEAT_INTERVAL", 15.0),
-            managed_only=_env_bool("SITEOPS_MANAGED_ONLY", True),
+            managed_only=_env_bool("SITEOPS_MANAGED_ONLY", False),
             nginx_container=os.environ.get("SITEOPS_NGINX_CONTAINER", ""),
             terminal_enabled=_env_bool("SITEOPS_TERMINAL_ENABLED", True),
             terminal_shell=os.environ.get("SITEOPS_TERMINAL_SHELL", ""),
@@ -447,7 +460,7 @@ class ContainerSampler:
     reading for the same container, kept in memory here.
     """
 
-    def __init__(self, managed_only: bool = True, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, managed_only: bool = False, clock: Callable[[], float] = time.monotonic):
         self.managed_only = managed_only
         self._clock = clock
         self._previous: Dict[str, Dict[str, Any]] = {}
@@ -466,8 +479,7 @@ class ContainerSampler:
     def collect(self, client: Any, timeout: float = CONTAINER_STATS_TIMEOUT) -> List[Dict[str, Any]]:
         filters = {"label": "%s=true" % MANAGED_LABEL} if self.managed_only else {}
         containers = list(client.containers.list(all=True, filters=filters, ignore_removed=True))
-        if self.managed_only:
-            containers = [c for c in containers if _is_managed(getattr(c, "labels", None))]
+        containers = [c for c in containers if _in_scope(getattr(c, "labels", None), self.managed_only)]
         containers = containers[:MAX_REPORTED_CONTAINERS]
         running = [c for c in containers if getattr(c, "status", None) == "running"]
         fetched = _run_bounded(self.fetch_stats, running, CONTAINER_STATS_WORKERS, timeout)
@@ -553,11 +565,11 @@ class ContainerSampler:
         return entry
 
 
-def docker_event_payload(event: Any) -> Optional[Dict[str, Any]]:
+def docker_event_payload(event: Any, managed_only: bool = False) -> Optional[Dict[str, Any]]:
     """Turn a raw Docker event into a ``docker_event`` payload.
 
-    Returns None for anything that isn't a start/stop/die of a container
-    labelled ``siteops.managed=true``.
+    Returns None for anything that isn't a start/stop/die of a container SiteOps
+    reports (see ``_in_scope``).
     """
     if not isinstance(event, dict):
         return None
@@ -568,20 +580,62 @@ def docker_event_payload(event: Any) -> Optional[Dict[str, Any]]:
         return None
     actor = event.get("Actor") or {}
     attributes = actor.get("Attributes") or {}
-    if str(attributes.get(MANAGED_LABEL, "")).lower() != "true":
-        return None
     labels = {k: v for k, v in attributes.items() if k not in _NON_LABEL_ATTRIBUTES}
+    if not _in_scope(labels, managed_only) or _is_oneoff(labels):
+        return None
     return {
         "event": action,
         "container_id": actor.get("ID") or event.get("id") or "",
         "container_name": attributes.get("name", ""),
-        "labels": labels,
+        "labels": _reported_labels(labels),
         "image": attributes.get("image", ""),
     }
 
 
-def _is_managed(labels: Optional[Dict[str, str]]) -> bool:
-    return str((labels or {}).get(MANAGED_LABEL, "")).lower() == "true"
+def _managed_label(labels: Optional[Dict[str, str]]) -> str:
+    return str((labels or {}).get(MANAGED_LABEL, "")).strip().lower()
+
+
+def _in_scope(labels: Optional[Dict[str, str]], managed_only: bool) -> bool:
+    """Whether SiteOps reports and may act on a container with these labels."""
+    value = _managed_label(labels)
+    return value == "true" if managed_only else value != "false"
+
+
+def _is_oneoff(labels: Optional[Dict[str, str]]) -> bool:
+    return str((labels or {}).get(ONEOFF_LABEL, "")).lower() == "true"
+
+
+def _reported_labels(labels: Dict[str, str]) -> Dict[str, str]:
+    return {k: v for k, v in labels.items() if k.startswith(REPORTED_LABEL_PREFIXES)}
+
+
+def _publishes_web_port(container: Any) -> bool:
+    """Whether a container publishes port 80 or 443 on the host."""
+    ports = _dig(getattr(container, "attrs", None), "NetworkSettings", "Ports")
+    if not isinstance(ports, dict):
+        return False
+    return any(
+        str(binding.get("HostPort")) in ("80", "443")
+        for bindings in ports.values()
+        for binding in (bindings or [])
+        if isinstance(binding, dict)
+    )
+
+
+def _parse_compose_config(text: str) -> Dict[str, Any]:
+    """The services in `docker compose config --format json` output (warnings may precede it)."""
+    start = 0 if text.startswith("{") else text.find("\n{") + 1
+    try:
+        services = json.JSONDecoder().raw_decode(text[start:])[0]["services"]
+    except (ValueError, KeyError, TypeError):
+        raise CommandError("could not read this project's compose configuration")
+    return services if isinstance(services, dict) else {}
+
+
+def _must_pull(service: Dict[str, Any]) -> bool:
+    """False for images built on this server: no registry has them, so a pull only fails."""
+    return not (service.get("build") and "/" not in str(service.get("image") or ""))
 
 
 def _tail_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -919,6 +973,8 @@ class Agent:
         self._command_tasks: "set[asyncio.Task[None]]" = set()
         self._compose_locks: Dict[str, asyncio.Lock] = {}
         self._registered = False
+        self._announced: "set[str]" = set()  # ids of containers reported as started
+        self._settling: "set[asyncio.Task[None]]" = set()
         self.run_process = run_process  # swappable in tests
         self.host_sampler = HostSampler()
         self.container_sampler = ContainerSampler(managed_only=config.managed_only)
@@ -1121,27 +1177,29 @@ class Agent:
     # -- (b) docker events -------------------------------------------------
 
     async def docker_event_loop(self) -> None:
-        """Forward start/stop/die of managed containers; survives Docker restarts."""
+        """Report running containers, then their start/stop/die; survives Docker restarts."""
         while True:
             stream: Any = None
             try:
                 client = await asyncio.to_thread(lambda: self.docker)
-                stream = await asyncio.to_thread(
-                    lambda: client.events(
-                        decode=True,
-                        filters={
-                            "type": "container",
-                            "event": list(DOCKER_EVENTS),
-                            "label": "%s=true" % MANAGED_LABEL,
-                        },
-                    )
-                )
+                filters: Dict[str, Any] = {"type": "container", "event": list(DOCKER_EVENTS)}
+                if self.config.managed_only:
+                    filters["label"] = "%s=true" % MANAGED_LABEL
+                stream = await asyncio.to_thread(lambda: client.events(decode=True, filters=filters))
                 # Containers that were already running before we connected.
                 await self._announce_running_containers(client)
                 async for event in self._iterate_in_thread(stream):
-                    payload = docker_event_payload(event)
-                    if payload is not None:
+                    payload = docker_event_payload(event, self.config.managed_only)
+                    if payload is None:
+                        continue
+                    if payload["event"] != "start":
                         await self.send("docker_event", payload)
+                    elif payload["container_id"] in self._announced or _managed_label(payload["labels"]) == "true":
+                        await self._announce(payload)
+                    else:
+                        task = asyncio.ensure_future(self._announce_if_it_stays(client, payload))
+                        self._settling.add(task)
+                        task.add_done_callback(self._settling.discard)
                 logger.warning("docker event stream ended")
             except asyncio.CancelledError:
                 raise
@@ -1151,14 +1209,41 @@ class Agent:
                 logger.warning("docker event watcher error: %s: %s", type(exc).__name__, exc)
             finally:
                 _close_quietly(stream)
+                for task in list(self._settling):
+                    task.cancel()
             await asyncio.sleep(self.config.docker_retry_interval)
+
+    async def _announce(self, payload: Dict[str, Any]) -> None:
+        self._announced.add(payload["container_id"])
+        await self.send("docker_event", payload)
+
+    async def _announce_if_it_stays(self, client: Any, payload: Dict[str, Any]) -> None:
+        """Report a newly started container, unless it turns out to be a short-lived job."""
+
+        def _running_policy() -> Optional[str]:
+            """Restart policy of the container, or None if it is gone or not running."""
+            attrs = client.containers.get(payload["container_id"]).attrs
+            if not _dig(attrs, "State", "Running"):
+                return None
+            return str(_dig(attrs, "HostConfig", "RestartPolicy", "Name") or "no")
+
+        try:
+            policy = await asyncio.to_thread(_running_policy)
+            if policy not in (None, "always", "unless-stopped"):
+                await asyncio.sleep(START_SETTLE_SECONDS)
+                policy = await asyncio.to_thread(_running_policy)
+            if policy is not None:
+                await self._announce(payload)
+        except Exception as exc:  # removed meanwhile, or disconnected (reconnecting re-announces)
+            logger.debug("container %s not reported: %s", payload["container_name"], exc)
 
     async def _announce_running_containers(self, client: Any) -> None:
         def _list() -> List[Dict[str, Any]]:
             found = []
-            for container in client.containers.list(filters={"label": "%s=true" % MANAGED_LABEL}):
+            filters = {"label": "%s=true" % MANAGED_LABEL} if self.config.managed_only else {}
+            for container in client.containers.list(filters=filters, ignore_removed=True):
                 labels = dict(getattr(container, "labels", None) or {})
-                if not _is_managed(labels):
+                if not _in_scope(labels, self.config.managed_only) or _is_oneoff(labels):
                     continue
                 image = ""
                 try:
@@ -1170,14 +1255,17 @@ class Agent:
                         "event": "start",
                         "container_id": container.id,
                         "container_name": container.name,
-                        "labels": labels,
+                        "labels": _reported_labels(labels),
                         "image": image,
                     }
                 )
             return found
 
-        for payload in await asyncio.to_thread(_list):
-            await self.send("docker_event", payload)
+        self._announced.clear()
+        containers = await asyncio.to_thread(_list)
+        for payload in containers:
+            await self._announce(payload)
+        logger.info("reporting %d running container(s)", len(containers))
 
     @staticmethod
     def _drain_in_thread(iterable: Any) -> "asyncio.Queue[Tuple[str, Any]]":
@@ -1256,6 +1344,7 @@ class Agent:
 
     def _on_registered(self, payload: Dict[str, Any]) -> None:
         self._registered = True
+        logger.info("registered with the control plane")  # install.sh waits for this line
         new_token = payload.get("auth_token")
         if isinstance(new_token, str) and new_token and new_token != self.auth_token:
             self.auth_token = new_token
@@ -1291,38 +1380,58 @@ class Agent:
     # -- docker helpers ----------------------------------------------------
 
     def _get_container(self, name: str) -> Any:
-        """Look up a container (blocking). Enforces the managed-only policy."""
+        """Look up a container (blocking). Refuses one SiteOps may not act on."""
         import docker.errors
 
         try:
             container = self.docker.containers.get(name)
         except docker.errors.NotFound:
             raise CommandError("container not found: %s" % name)
-        if self.config.managed_only and not _is_managed(getattr(container, "labels", None)):
-            raise CommandError("container is not managed by SiteOps (missing label %s=true)" % MANAGED_LABEL)
+        self._check_scope([container], "container")
         return container
 
+    def _check_scope(self, containers: List[Any], what: str) -> None:
+        labels = [getattr(c, "labels", None) for c in containers]
+        if self.config.managed_only:
+            if not any(_in_scope(item, True) for item in labels):
+                raise CommandError("%s is not managed by SiteOps (missing label %s=true)" % (what, MANAGED_LABEL))
+        elif not all(_in_scope(item, False) for item in labels):
+            raise CommandError("%s is excluded from SiteOps (label %s=false)" % (what, MANAGED_LABEL))
+
     def _compose_base_argv(self, project: str) -> Tuple[List[str], str]:
-        """Fixed `docker compose` argv prefix + working dir for a known project (blocking)."""
+        """Fixed `docker compose` argv prefix + working dir for a known project (blocking).
+
+        Uses the same directory, compose files and env files the project was started
+        with; anything missing is an error, because continuing without it could recreate
+        the containers with a different configuration.
+        """
         containers = self.docker.containers.list(
             all=True, filters={"label": "com.docker.compose.project=%s" % project}
         )
         if not containers:
             raise CommandError("unknown compose project: %s" % project)
-        if self.config.managed_only and not any(_is_managed(getattr(c, "labels", None)) for c in containers):
-            raise CommandError("compose project is not managed by SiteOps (missing label %s=true)" % MANAGED_LABEL)
-        labels = getattr(containers[0], "labels", None) or {}
+        self._check_scope(containers, "compose project")
+        all_labels = [getattr(c, "labels", None) or {} for c in containers]
+        if len({labels.get("com.docker.compose.project.working_dir", "") for labels in all_labels}) > 1:
+            raise CommandError("more than one directory on this host uses the compose project name %s" % project)
+        # Containers created at different times can list different files: the newest is current.
+        newest = max(containers, key=lambda c: str(_dig(getattr(c, "attrs", None), "Created") or ""))
+        labels = getattr(newest, "labels", None) or {}
         working_dir = labels.get("com.docker.compose.project.working_dir", "")
         if not working_dir or not os.path.isabs(working_dir) or not os.path.isdir(working_dir):
             raise CommandError("compose project directory not found on this host")
         argv = ["docker", "compose", "-p", project, "--project-directory", working_dir]
-        for config_file in (labels.get("com.docker.compose.project.config_files") or "").split(","):
-            config_file = config_file.strip()
-            if config_file and os.path.isabs(config_file):
-                argv += ["-f", config_file]
+        for label, flag in (("environment_file", "--env-file"), ("config_files", "-f")):
+            for name in (labels.get("com.docker.compose.project." + label) or "").split(","):
+                if not name.strip():
+                    continue
+                path = os.path.join(working_dir, name.strip())
+                if not os.path.isfile(path):
+                    raise CommandError("%s, which this project was started with, no longer exists" % path)
+                argv += [flag, path]
         return argv, working_dir
 
-    async def _compose_pull_up(self, project: str, extra_env: Optional[Dict[str, str]] = None) -> str:
+    async def _compose_pull_up(self, project: str, rollback_tag: str = "") -> str:
         lock = self._compose_locks.setdefault(project, asyncio.Lock())
         if lock.locked():
             raise CommandError("another deploy is already running for this project")
@@ -1332,15 +1441,48 @@ class Agent:
             # Don't hand the agent's own credentials to compose / its plugins.
             for key in ("SITEOPS_ENROLLMENT_TOKEN", "SITEOPS_AUTH_TOKEN"):
                 env.pop(key, None)
-            env.update(extra_env or {})
-            outputs = []
-            for step in (["pull"], ["up", "-d", "--remove-orphans"]):
-                code, text = await self.run_process(base + step, COMPOSE_TIMEOUT, env=env, cwd=working_dir)
-                outputs.append(text)
+            if rollback_tag:
+                env.update({"SITEOPS_TAG": rollback_tag, "IMAGE_TAG": rollback_tag, "TAG": rollback_tag})
+
+            async def compose(*step: str) -> str:
+                code, text = await self.run_process(base + list(step), COMPOSE_TIMEOUT, env=env, cwd=working_dir)
                 if code != 0:
                     raise CommandError(
                         "docker compose %s failed (exit %s): %s" % (step[0], code, _tail_text(text, 4000).strip())
                     )
+                return text
+
+            # Look before touching anything. The resolved configuration holds the
+            # project's secrets: it is only inspected here, never logged or sent.
+            config = await compose("config", "--format", "json")
+            unset = sorted(set(UNSET_VARIABLE_RE.findall(config)))
+            if unset:
+                raise CommandError(
+                    "not deployed: %s not set on this server, so containers could start with blank values. "
+                    "Add to %s (an empty value is fine)." % (", ".join(unset), os.path.join(working_dir, ".env"))
+                )
+            services = _parse_compose_config(config)
+            if rollback_tag and not any(
+                str(service.get("image") or "").endswith(":" + rollback_tag) for service in services.values()
+            ):
+                raise CommandError(
+                    "not rolled back: no image in this project uses the tag. Reference it in the compose "
+                    "file, e.g. image: app:${IMAGE_TAG:-latest}"
+                )
+
+            outputs = []
+            pull = [name for name, service in services.items() if _must_pull(service)]
+            if pull:
+                outputs.append(await compose("pull", "--", *pull))
+            built_here = [name for name in services if name not in pull]
+            if built_here:
+                outputs.append(
+                    "Built on this server, not pulled: %s. Build a new image first to ship new code.\n"
+                    % ", ".join(built_here)
+                )
+            # No --remove-orphans: on a server SiteOps didn't set up, an "orphan" can be
+            # another stack that happens to share the project name.
+            outputs.append(await compose("up", "-d"))
             return _tail_text("".join(outputs))
 
     # -- commands ----------------------------------------------------------
@@ -1362,21 +1504,42 @@ class Agent:
     async def cmd_rollback(self, payload: Dict[str, Any]) -> str:
         project = _require_str(payload, "compose_project", COMPOSE_PROJECT_RE)
         tag = _require_str(payload, "target_tag", IMAGE_TAG_RE)
-        return await self._compose_pull_up(project, {"SITEOPS_TAG": tag, "IMAGE_TAG": tag, "TAG": tag})
+        return await self._compose_pull_up(project, rollback_tag=tag)
+
+    def _find_nginx_container(self) -> Any:
+        """The container nginx_reload applies to, or None for the host's nginx (blocking)."""
+        import docker.errors
+
+        name = self.config.nginx_container
+        if name:
+            if not CONTAINER_RE.match(name):
+                raise CommandError("SITEOPS_NGINX_CONTAINER is not a valid container name")
+            try:
+                return self.docker.containers.get(name)
+            except docker.errors.NotFound:
+                raise CommandError("nginx container not found: %s" % name)
+        # Whatever publishes 80/443 is the web server here, even if the host has an nginx too.
+        try:
+            candidates = [c for c in self.docker.containers.list(ignore_removed=True) if _publishes_web_port(c)]
+        except Exception as exc:  # Docker is down or absent: the host's nginx may still be there
+            logger.debug("could not look for an nginx container: %s", exc)
+            return None
+        for container in candidates:
+            if not _in_scope(getattr(container, "labels", None), self.config.managed_only):
+                continue
+            try:
+                code, _ = container.exec_run(["nginx", "-v"])
+            except docker.errors.APIError:
+                continue
+            if code == 0:
+                return container
+        return None
 
     async def cmd_nginx_reload(self, payload: Dict[str, Any]) -> str:
-        container_name = self.config.nginx_container
-        if container_name:
-            if not CONTAINER_RE.match(container_name):
-                raise CommandError("SITEOPS_NGINX_CONTAINER is not a valid container name")
+        container = await asyncio.to_thread(self._find_nginx_container)
+        if container is not None:
 
             def _reload_in_container() -> str:
-                import docker.errors
-
-                try:
-                    container = self.docker.containers.get(container_name)
-                except docker.errors.NotFound:
-                    raise CommandError("nginx container not found: %s" % container_name)
                 collected = []
                 for argv in (["nginx", "-t"], ["nginx", "-s", "reload"]):
                     code, out = container.exec_run(argv)

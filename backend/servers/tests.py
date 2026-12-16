@@ -60,7 +60,7 @@ def test_add_server_creates_server_and_returns_install_command(admin_client):
     assert resp.data["server"]["id"] == str(server.id)
     assert resp.data["install_command"] == (
         "curl -fsSL http://testserver/install.sh | "
-        "sudo SITEOPS_AGENT_SOURCE_URL=http://testserver/agent "
+        "$(command -v sudo) env SITEOPS_AGENT_SOURCE_URL=http://testserver/agent "
         f"bash -s -- http://testserver/ws/agent/{server.id}/ {token}"
     )
     assert resp.data["agent_ws_path"] == f"/ws/agent/{server.id}/"
@@ -85,7 +85,7 @@ def test_add_server_uses_public_url_setting(admin_client, settings):
         resp = admin_client.post(URL, {"name": "web-1"}, format="json")
     assert resp.data["install_command"].startswith(
         "curl -fsSL https://ops.example.com/install.sh | "
-        "sudo SITEOPS_AGENT_SOURCE_URL=https://ops.example.com/agent bash -s -- "
+        "$(command -v sudo) env SITEOPS_AGENT_SOURCE_URL=https://ops.example.com/agent bash -s -- "
     )
 
 

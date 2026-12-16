@@ -54,7 +54,16 @@ class HandleDockerEventTests(TestCase):
 
         self.assertEqual(Site.objects.count(), 1)
 
-    def test_unmanaged_container_is_ignored(self):
+    def test_container_without_siteops_label_creates_site(self):
+        payload = self._start_payload()
+        payload["labels"] = {}
+
+        site = handle_docker_event(self.server, "start", payload)
+
+        self.assertIsNotNone(site)
+        self.assertEqual(site.status, Site.Status.ACTIVE)
+
+    def test_opted_out_container_is_ignored(self):
         payload = self._start_payload()
         payload["labels"] = {"siteops.managed": "false"}
 

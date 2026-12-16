@@ -44,6 +44,27 @@ Everyone sets their own password and two-factor authentication under **Settings*
 Every admin should turn two-factor on: an admin session can open a root shell on
 every managed server.
 
+### Adding a server that is already in use
+
+**Servers → Add server**, then paste the one command it shows on that server. It
+installs what is missing (Python, Docker Compose, or Docker itself when the server has no
+container runtime), never restarts or changes running containers, and ends once the
+agent is connected. Every running container then shows up under **Sites**, with
+metrics, logs and all actions, without labels or compose changes.
+
+- Hide a container from SiteOps with the label `siteops.managed=false`. To list only
+  containers labelled `siteops.managed=true` instead, add `SITEOPS_MANAGED_ONLY=1` to
+  `/etc/siteops-agent/agent.env` and restart `siteops-agent`.
+- A new container without an `always`/`unless-stopped` restart policy appears after 30
+  seconds, so short jobs such as migrations are not reported as stopped sites.
+- **Redeploy** reuses the project's own compose and env files. It pulls registry images;
+  images built on the server are started as they are, so build first to ship new code.
+  It refuses, without touching anything, if a compose variable is not set on the server.
+- **Rollback** needs an image that uses the tag, e.g. `image: app:${IMAGE_TAG:-latest}`.
+- **Reload nginx** applies to the nginx container publishing port 80/443, otherwise to
+  nginx on the host.
+- To update an agent, get a **New install command** on the server's page and run it.
+
 ### Website and certificate checks
 
 Give a site a public domain (site page → *Website monitoring*, or the container label

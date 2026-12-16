@@ -59,9 +59,10 @@ def _public_base_url(request) -> str:
 def build_install_command(base_url: str, token: str, server_id) -> str:
     # install.sh takes <control-plane-url> <enrollment-token>; it converts http(s) to
     # ws(s) itself and downloads main.py / requirements.txt from SITEOPS_AGENT_SOURCE_URL.
+    # `$(command -v sudo)` is empty on servers without sudo, where people log in as root.
     return (
         f"curl -fsSL {base_url}/install.sh | "
-        f"sudo SITEOPS_AGENT_SOURCE_URL={base_url}/agent "
+        f"$(command -v sudo) env SITEOPS_AGENT_SOURCE_URL={base_url}/agent "
         f"bash -s -- {base_url}/ws/agent/{server_id}/ {token}"
     )
 

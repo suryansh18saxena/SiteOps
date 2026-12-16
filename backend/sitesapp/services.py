@@ -40,27 +40,27 @@ def clean_domain(value: Any) -> str:
     value = value.strip().lower().rstrip(".")
     return value if DOMAIN_RE.match(value) else ""
 
-# docker_event payload `event` values that mean "this managed container is up".
+# docker_event payload `event` values that mean "this container is up".
 START_EVENTS = {"start", "started", "create", "created", "restart", "unpause"}
-# ... and values that mean "this managed container is gone/stopping".
+# ... and values that mean "this container is gone/stopping".
 STOP_EVENTS = {"stop", "stopped", "die", "died", "kill", "killed", "destroy", "destroyed", "remove", "removed", "pause"}
 
 
-def _is_managed(labels: dict[str, Any]) -> bool:
-    value = labels.get(MANAGED_LABEL)
-    return str(value).strip().lower() in ("true", "1", "yes")
+def _is_excluded(labels: dict[str, Any]) -> bool:
+    """Every container the agent reports is a site unless its label opts it out."""
+    return str(labels.get(MANAGED_LABEL, "")).strip().lower() in ("false", "0", "no")
 
 
 def handle_docker_event(server: Server, event_type: str | None, payload: dict[str, Any]) -> Site | None:
-    """Create/update (start) or deactivate (stop) a `Site` for a managed container.
+    """Create/update (start) or deactivate (stop) a `Site` for a container.
 
     Returns the affected `Site`, or `None` if the event was ignored (container
-    isn't `siteops.managed=true`, or the event type isn't one we track).
+    labelled `siteops.managed=false`, or the event type isn't one we track).
     """
     payload = payload or {}
     labels = payload.get("labels") or {}
 
-    if not _is_managed(labels):
+    if _is_excluded(labels):
         return None
 
     container_name = payload.get("container_name") or payload.get("container_id") or ""

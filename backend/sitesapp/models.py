@@ -7,8 +7,8 @@ class Site(models.Model):
     """A discovered container ("site") running on a managed `Server`.
 
     Created/updated by auto-discovery (see `sitesapp.services.handle_docker_event`)
-    from `docker_event` messages the agent sends for containers labeled
-    `siteops.managed=true`. A site that stops is marked `inactive` so history is
+    from `docker_event` messages the agent sends for every running container not
+    labelled `siteops.managed=false`. A site that stops is marked `inactive` so history is
     kept; only an admin removes one (DELETE /api/sites/<id>/).
     """
 

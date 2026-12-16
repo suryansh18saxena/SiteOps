@@ -88,7 +88,11 @@ def managed_container(name="acme_web_1", labels=None):
     container.name = name
     container.id = "c0ffee" * 10
     container.labels = {"siteops.managed": "true"} if labels is None else labels
-    container.attrs = {"Config": {"Image": "acme/web:1.0"}}
+    container.attrs = {
+        "Config": {"Image": "acme/web:1.0"},
+        "State": {"Running": True},
+        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
+    }
     return container
 
 
@@ -191,13 +195,18 @@ def test_heartbeat_repeats(tmp_path):
 # -- docker events -----------------------------------------------------------
 
 
-def test_managed_docker_event_is_forwarded(tmp_path):
-    unmanaged = {
-        "Type": "container",
-        "Action": "start",
-        "Actor": {"ID": "zzz", "Attributes": {"name": "random_db", "image": "postgres"}},
-    }
-    agent = make_agent(tmp_path, make_docker(events=[unmanaged, MANAGED_EVENT]))
+UNLABELLED_EVENT = {
+    "Type": "container",
+    "Action": "start",
+    "Actor": {
+        "ID": "zzz",
+        "Attributes": {"name": "random_db", "image": "postgres", "traefik.auth": "admin:$apr1$hash"},
+    },
+}
+
+
+def test_managed_only_mode_forwards_labelled_containers_only(tmp_path):
+    agent = make_agent(tmp_path, make_docker(events=[UNLABELLED_EVENT, MANAGED_EVENT]), managed_only=True)
 
     async def scenario(ws):
         await ws.wait_for(lambda m: m["type"] == "docker_event")
@@ -217,17 +226,57 @@ def test_managed_docker_event_is_forwarded(tmp_path):
     assert set(filters["event"]) == {"start", "stop", "die"}
 
 
-def test_running_managed_containers_are_announced_on_connect(tmp_path):
-    agent = make_agent(tmp_path, make_docker(containers=[managed_container()]))
+def test_every_running_container_is_announced_on_connect(tmp_path):
+    """A server that was never prepared for SiteOps: nothing carries a siteops label."""
+    containers = [
+        managed_container(name="shop_web", labels={"com.docker.compose.project": "shop", "secret": "s3cret"}),
+        managed_container(name="plain", labels={}),
+        managed_container(name="opted_out", labels={"siteops.managed": "false"}),
+        managed_container(name="shop_migrate_run_1", labels={"com.docker.compose.oneoff": "True"}),
+    ]
+    agent = make_agent(tmp_path, make_docker(containers=containers))
 
     async def scenario(ws):
-        await ws.wait_for(lambda m: m["type"] == "docker_event")
+        await ws.wait_for(lambda m: len(ws.of_type("docker_event")) >= 2)
+        await asyncio.sleep(0.05)
 
     ws = run_session(agent, scenario)
-    payload = ws.of_type("docker_event")[0]["payload"]
-    assert payload["event"] == "start"
-    assert payload["container_name"] == "acme_web_1"
-    assert payload["labels"] == {"siteops.managed": "true"}
+    payloads = [m["payload"] for m in ws.of_type("docker_event")]
+    assert [(p["event"], p["container_name"]) for p in payloads] == [("start", "shop_web"), ("start", "plain")]
+    # Labels SiteOps has no use for never leave the server.
+    assert payloads[0]["labels"] == {"com.docker.compose.project": "shop"}
+    assert "label" not in agent.docker.events.call_args.kwargs["filters"]
+
+
+def _run_unlabelled_start(tmp_path, monkeypatch, attrs_sequence):
+    monkeypatch.setattr(main, "START_SETTLE_SECONDS", 0.05)
+    docker_client = make_docker(events=[UNLABELLED_EVENT])
+    docker_client.containers.get.side_effect = [MagicMock(attrs=attrs) for attrs in attrs_sequence]
+    agent = make_agent(tmp_path, docker_client)
+
+    async def scenario(ws):
+        await asyncio.sleep(0.4)
+
+    return [m["payload"]["container_name"] for m in run_session(agent, scenario).of_type("docker_event")]
+
+
+def _attrs(running, policy):
+    return {"State": {"Running": running}, "HostConfig": {"RestartPolicy": {"Name": policy}}}
+
+
+def test_new_long_running_container_is_reported_at_once(tmp_path, monkeypatch):
+    # Only one lookup is scripted: waiting and looking again would fail.
+    assert _run_unlabelled_start(tmp_path, monkeypatch, [_attrs(True, "always")]) == ["random_db"]
+
+
+def test_new_container_without_restart_policy_is_reported_once_it_stays(tmp_path, monkeypatch):
+    attrs = [_attrs(True, "no"), _attrs(True, "no")]
+    assert _run_unlabelled_start(tmp_path, monkeypatch, attrs) == ["random_db"]
+
+
+def test_short_lived_job_is_not_reported(tmp_path, monkeypatch):
+    attrs = [_attrs(True, "no"), _attrs(False, "no")]
+    assert _run_unlabelled_start(tmp_path, monkeypatch, attrs) == []
 
 
 @pytest.mark.parametrize("action", ["start", "stop", "die"])
@@ -242,7 +291,11 @@ def test_docker_event_payload_actions(action):
         dict(MANAGED_EVENT, Action="exec_start: sh"),
         dict(MANAGED_EVENT, Action="destroy"),
         dict(MANAGED_EVENT, Type="network"),
-        {"Type": "container", "Action": "start", "Actor": {"ID": "x", "Attributes": {"name": "n"}}},
+        {
+            "Type": "container",
+            "Action": "start",
+            "Actor": {"ID": "x", "Attributes": {"name": "n", "com.docker.compose.oneoff": "True"}},
+        },
         {
             "Type": "container",
             "Action": "start",
@@ -278,11 +331,27 @@ def test_restart_container_calls_docker_and_replies(tmp_path):
     assert result["payload"]["error"] == ""
 
 
-def test_restart_refuses_unmanaged_container(tmp_path):
+def test_restart_works_on_a_container_without_labels(tmp_path):
     container = managed_container(labels={})
     docker_client = make_docker()
     docker_client.containers.get.return_value = container
     agent = make_agent(tmp_path, docker_client)
+
+    async def scenario(ws):
+        ws.feed("restart_container", {"container": "postgres"}, request_id="req-1")
+        await ws.result_for("req-1")
+
+    ws = run_session(agent, scenario)
+    container.restart.assert_called_once()
+    assert ws.of_type("command_result")[0]["payload"]["ok"] is True
+
+
+@pytest.mark.parametrize("labels,managed_only", [({}, True), ({"siteops.managed": "false"}, False)])
+def test_restart_refuses_container_out_of_scope(tmp_path, labels, managed_only):
+    container = managed_container(labels=labels)
+    docker_client = make_docker()
+    docker_client.containers.get.return_value = container
+    agent = make_agent(tmp_path, docker_client, managed_only=managed_only)
 
     async def scenario(ws):
         ws.feed("restart_container", {"container": "postgres"}, request_id="req-1")
@@ -358,6 +427,7 @@ def test_unknown_command_is_refused(tmp_path):
 
 
 def _compose_container(tmp_path, managed=True):
+    (tmp_path / "docker-compose.yml").touch()
     labels = {
         "com.docker.compose.project": "acme",
         "com.docker.compose.project.working_dir": str(tmp_path),
@@ -368,12 +438,19 @@ def _compose_container(tmp_path, managed=True):
     return managed_container(labels=labels)
 
 
-def _record_processes(agent, returncode=0):
+REGISTRY_SERVICE = {"image": "ghcr.io/acme/web:v1.2.3"}
+
+
+def _record_processes(agent, returncode=0, services=None, config_prefix="", fail_step=None):
+    """Fake process runner. `docker compose config` answers with `services`; a non-zero
+    returncode applies to `fail_step` (default: every step)."""
     calls = []
+    config = config_prefix + json.dumps({"services": services or {"web": REGISTRY_SERVICE}}, indent=2)
 
     async def fake_run_process(argv, timeout, env=None, cwd=None):
         calls.append({"argv": argv, "env": env, "cwd": cwd})
-        return returncode, "done\n"
+        code = returncode if fail_step is None or fail_step in argv else 0
+        return code, config if "config" in argv else "done\n"
 
     agent.run_process = fake_run_process
     return calls
@@ -394,35 +471,129 @@ def test_compose_pull_up_runs_fixed_argv(tmp_path):
         "--project-directory", str(tmp_path),
         "-f", str(tmp_path / "docker-compose.yml"),
     ]
-    assert [c["argv"] for c in calls] == [base + ["pull"], base + ["up", "-d", "--remove-orphans"]]
+    assert [c["argv"] for c in calls] == [
+        base + ["config", "--format", "json"],
+        base + ["pull", "--", "web"],
+        base + ["up", "-d"],  # never --remove-orphans: those can be someone else's containers
+    ]
     assert all(isinstance(c["argv"], list) for c in calls)
     assert ws.of_type("command_result")[0]["payload"]["ok"] is True
 
 
 def test_compose_failure_stops_before_up(tmp_path):
     agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path)]))
-    calls = _record_processes(agent, returncode=1)
+    calls = _record_processes(agent, returncode=1, fail_step="pull")
 
     async def scenario(ws):
         ws.feed("compose_pull_up", {"compose_project": "acme"}, request_id="req-1")
         await ws.result_for("req-1")
 
     ws = run_session(agent, scenario)
-    assert len(calls) == 1  # pull failed, `up` never ran
+    assert not any("up" in c["argv"] for c in calls)
     assert ws.of_type("command_result")[0]["payload"]["ok"] is False
 
 
-def test_compose_refuses_unmanaged_project(tmp_path):
+def _deploy(agent, command="compose_pull_up", **payload):
+    async def scenario(ws):
+        ws.feed(command, {"compose_project": "acme", **payload}, request_id="req-1")
+        await ws.result_for("req-1")
+
+    return run_session(agent, scenario).of_type("command_result")[0]["payload"]
+
+
+def test_compose_works_on_a_project_without_labels(tmp_path):
     agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path, managed=False)]))
+    _record_processes(agent)
+    assert _deploy(agent)["ok"] is True
+
+
+def test_compose_refuses_unmanaged_project_in_managed_only_mode(tmp_path):
+    docker_client = make_docker(containers=[_compose_container(tmp_path, managed=False)])
+    agent = make_agent(tmp_path, docker_client, managed_only=True)
     calls = _record_processes(agent)
-
-    async def scenario(ws):
-        ws.feed("compose_pull_up", {"compose_project": "acme"}, request_id="req-1")
-        await ws.result_for("req-1")
-
-    ws = run_session(agent, scenario)
+    assert _deploy(agent)["ok"] is False
     assert calls == []
-    assert ws.of_type("command_result")[0]["payload"]["ok"] is False
+
+
+def test_redeploy_does_not_pull_images_built_on_the_server(tmp_path):
+    agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path)]))
+    services = {
+        "web": {"build": {"context": "./src"}, "image": "shop-web:latest"},
+        "unnamed": {"build": {"context": "./src"}},
+        "api": {"build": {"context": "./api"}, "image": "ghcr.io/acme/api:latest"},
+        "cache": {"image": "redis:7"},
+    }
+    calls = _record_processes(agent, services=services)
+    result = _deploy(agent)
+    assert result["ok"] is True
+    assert calls[1]["argv"][-4:] == ["pull", "--", "api", "cache"]
+    assert "web, unnamed" in result["output"]
+
+
+def test_redeploy_with_only_local_images_skips_pull(tmp_path):
+    agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path)]))
+    calls = _record_processes(agent, services={"web": {"build": {"context": "."}, "image": "shop-web:latest"}})
+    assert _deploy(agent)["ok"] is True
+    assert [c["argv"][-1] for c in calls] == ["json", "-d"]
+
+
+def test_redeploy_refuses_when_a_variable_would_be_blank(tmp_path):
+    """Started by hand with DB_PASSWORD exported in a shell: the agent doesn't have it."""
+    agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path)]))
+    warning = 'time="x" level=warning msg="The \\"DB_PASSWORD\\" variable is not set. Defaulting to a blank string."\n'
+    services = {"web": dict(REGISTRY_SERVICE, environment={"OTHER": "top-secret-value"})}
+    calls = _record_processes(agent, services=services, config_prefix=warning)
+    result = _deploy(agent)
+    assert result["ok"] is False
+    assert "DB_PASSWORD" in result["error"]
+    assert "top-secret-value" not in json.dumps(result)
+    assert len(calls) == 1
+
+
+def test_redeploy_uses_the_files_the_project_was_started_with(tmp_path):
+    old, new = _compose_container(tmp_path), _compose_container(tmp_path)
+    (tmp_path / "override.yml").touch()
+    (tmp_path / "prod.env").touch()
+    old.attrs = {"Created": "2026-01-01T00:00:00Z"}
+    new.attrs = {"Created": "2026-02-01T00:00:00Z"}
+    new.labels["com.docker.compose.project.config_files"] += ",override.yml"  # v1 wrote relative paths
+    new.labels["com.docker.compose.project.environment_file"] = str(tmp_path / "prod.env")
+    agent = make_agent(tmp_path, make_docker(containers=[old, new]))
+    calls = _record_processes(agent)
+    assert _deploy(agent)["ok"] is True
+    assert calls[-1]["argv"][6:] == [
+        "--env-file", str(tmp_path / "prod.env"),
+        "-f", str(tmp_path / "docker-compose.yml"),
+        "-f", str(tmp_path / "override.yml"),
+        "up", "-d",
+    ]
+
+
+def test_redeploy_refuses_when_a_compose_file_is_gone(tmp_path):
+    container = _compose_container(tmp_path)
+    (tmp_path / "docker-compose.yml").unlink()
+    agent = make_agent(tmp_path, make_docker(containers=[container]))
+    calls = _record_processes(agent)
+    result = _deploy(agent)
+    assert result["ok"] is False and "no longer exists" in result["error"]
+    assert calls == []
+
+
+def test_redeploy_refuses_a_project_name_shared_by_two_directories(tmp_path):
+    other = _compose_container(tmp_path)
+    other.labels["com.docker.compose.project.working_dir"] = "/srv/other"
+    agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path), other]))
+    calls = _record_processes(agent)
+    assert _deploy(agent)["ok"] is False
+    assert calls == []
+
+
+def test_rollback_refuses_when_no_image_uses_the_tag(tmp_path):
+    agent = make_agent(tmp_path, make_docker(containers=[_compose_container(tmp_path)]))
+    calls = _record_processes(agent, services={"web": {"image": "acme/web:latest"}})
+    result = _deploy(agent, "rollback", target_tag="v1.2.3")
+    assert result["ok"] is False and "not rolled back" in result["error"]
+    assert len(calls) == 1
 
 
 def test_rollback_passes_tag_through_environment_only(tmp_path, monkeypatch):
@@ -436,7 +607,7 @@ def test_rollback_passes_tag_through_environment_only(tmp_path, monkeypatch):
 
     ws = run_session(agent, scenario)
     assert ws.of_type("command_result")[0]["payload"]["ok"] is True
-    assert len(calls) == 2
+    assert len(calls) == 3
     for call in calls:
         assert "v1.2.3" not in call["argv"]
         assert call["env"]["IMAGE_TAG"] == "v1.2.3"
@@ -472,6 +643,45 @@ def test_nginx_reload_in_container(tmp_path):
     ws = run_session(agent, scenario)
     assert [c.args[0] for c in container.exec_run.call_args_list] == [["nginx", "-t"], ["nginx", "-s", "reload"]]
     assert ws.of_type("command_result")[0]["payload"]["ok"] is True
+
+
+def _web_server(name, exec_code):
+    container = managed_container(name=name, labels={})
+    container.attrs = {"NetworkSettings": {"Ports": {"443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "443"}], "9/tcp": None}}}
+    container.exec_run.return_value = (exec_code, b"ok\n")
+    return container
+
+
+def test_nginx_reload_finds_the_container_that_serves_the_web_ports(tmp_path, monkeypatch):
+    """The host has an nginx binary too, but a container owns 80/443."""
+    monkeypatch.setattr(main.shutil, "which", lambda name, path=None: "/usr/sbin/nginx")
+    internal = managed_container(name="media", labels={})
+    proxy = _web_server("proxy", 0)
+    agent = make_agent(tmp_path, make_docker(containers=[internal, proxy]))
+    calls = _record_processes(agent)
+
+    async def scenario(ws):
+        ws.feed("nginx_reload", {}, request_id="req-1")
+        await ws.result_for("req-1")
+
+    ws = run_session(agent, scenario)
+    assert ws.of_type("command_result")[0]["payload"]["ok"] is True
+    assert [c.args[0] for c in proxy.exec_run.call_args_list][-2:] == [["nginx", "-t"], ["nginx", "-s", "reload"]]
+    internal.exec_run.assert_not_called()
+    assert calls == []
+
+
+def test_nginx_reload_uses_the_host_when_the_web_container_is_not_nginx(tmp_path, monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda name, path=None: "/usr/sbin/nginx")
+    agent = make_agent(tmp_path, make_docker(containers=[_web_server("traefik", 127)]))
+    calls = _record_processes(agent)
+
+    async def scenario(ws):
+        ws.feed("nginx_reload", {}, request_id="req-1")
+        await ws.result_for("req-1")
+
+    run_session(agent, scenario)
+    assert [c["argv"][1] for c in calls] == ["-t", "-s"]
 
 
 def test_get_logs_returns_lines_and_filters(tmp_path):

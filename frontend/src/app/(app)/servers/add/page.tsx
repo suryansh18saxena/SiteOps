@@ -81,7 +81,7 @@ export default function Page() {
 
       <Card className="p-5">
         <ol className="mb-5 grid gap-3 text-sm sm:grid-cols-3">
-          {["Name the server", "Run the install command as root", "It appears on the dashboard"].map((step, i) => (
+          {["Name the server", "Paste one command on it", "Its containers appear here"].map((step, i) => (
             <li key={step} className="flex items-center gap-2 text-fg-2">
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-3 text-xs font-semibold text-fg">
                 {i + 1}
@@ -122,7 +122,7 @@ export default function Page() {
           <section aria-live="polite">
             <h2 className="text-base font-semibold text-fg">Install the agent on {result.server.name}</h2>
             <p className="mt-1 text-sm text-muted">
-              Run this on the server as root. The enrollment token inside is single-use, expires in 24 hours and is shown
+              Paste this on the server, as root or a user with sudo. The enrollment token inside is single-use, expires in 24 hours and is shown
               only once — copy it now.
             </p>
             <div className="mt-4 overflow-hidden rounded-lg border border-line bg-[#0a0a09]">
@@ -130,7 +130,7 @@ export default function Page() {
                 <code>{result.install_command}</code>
               </pre>
               <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2">
-                <span className="text-xs text-muted">Needs python3, python3-venv, curl and Docker on the server.</span>
+                <span className="text-xs text-muted">Installs anything missing. Running containers are not touched.</span>
                 <Button size="sm" onClick={copyCommand}>
                   {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   {copied ? "Copied" : "Copy"}

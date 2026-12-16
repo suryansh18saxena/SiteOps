@@ -30,7 +30,7 @@ export default function SitesPage() {
 
   return (
     <>
-      <PageHeader title="Sites" description="Containers labelled siteops.managed=true, discovered automatically on every server." />
+      <PageHeader title="Sites" description="Every container running on your servers, discovered automatically." />
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-72">
@@ -56,7 +56,7 @@ export default function SitesPage() {
           <EmptyState
             icon={<Boxes className="h-8 w-8" />}
             title={q || filter !== "all" ? "No sites match" : "No sites discovered yet"}
-            description={q || filter !== "all" ? "Try a different search or filter." : "Start a container with the label siteops.managed=true on any connected server."}
+            description={q || filter !== "all" ? "Try a different search or filter." : "Containers running on a connected server appear here on their own. If a server is connected but empty, run its install command again to update the agent."}
           />
         </Card>
       ) : (

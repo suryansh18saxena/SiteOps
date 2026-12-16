@@ -69,7 +69,8 @@ Agent -> control plane message types:
 - `heartbeat` — periodic; `payload: {cpu_pct, mem_pct, disk_pct, ...}` (full shape under
   "Metrics history & dashboards" below)
 - `docker_event` — container start/stop/die; `payload: {event, container_id, container_name, labels}`
-  (auto-discovery: a container with label `siteops.managed=true` should be registered/updated as a `Site`)
+  (auto-discovery: every running container is registered/updated as a `Site`; the label
+  `siteops.managed=false` opts one out. `labels` holds only `siteops.*` and `com.docker.compose.*`)
 - `log_chunk` — streamed log lines; `payload: {container, lines: [...]}`
 - `terminal_data` — raw PTY output; `payload: {session_id, data}`
 - `command_result` — reply to a command the control plane sent; `payload: {ok, output, error}`
@@ -157,7 +158,7 @@ metrics storage elsewhere. Time-series history lives in `ServerMetricSample` /
                                                # non-loopback NICs (Docker veth*/docker*/br-* excluded)
   disk_read_bps, disk_write_bps,               # bytes/s since previous heartbeat
   uptime_s, cpu_count,
-  containers: [                                # siteops.managed=true only (unless SITEOPS_MANAGED_ONLY=0),
+  containers: [                                # all but siteops.managed=false (see SITEOPS_MANAGED_ONLY),
     {name, id, status, health, restart_count,  # incl. stopped ones (their metrics are null)
      cpu_pct, mem_bytes, mem_limit_bytes, mem_pct, net_rx_bps, net_tx_bps}
   ]

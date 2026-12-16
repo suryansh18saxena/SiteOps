@@ -98,7 +98,7 @@ export default function ServerDetailPage() {
         <Card className="xl:col-span-2">
           <CardHeader title="Sites on this server" subtitle={`${server.sites.length} discovered`} />
           {server.sites.length === 0 ? (
-            <EmptyState title="No sites yet" description="Start a container with the label siteops.managed=true and it appears here automatically." />
+            <EmptyState title="No sites yet" description="Running containers appear here on their own. If some are missing, get a new install command below and run it to update the agent." />
           ) : (
             <div className="overflow-x-auto px-2 pb-2 pt-2">
               <table className="w-full min-w-[520px] text-sm">
