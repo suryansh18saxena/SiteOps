@@ -114,7 +114,7 @@ services:
       SITEOPS_DOMAIN: ${SITEOPS_DOMAIN:?set SITEOPS_DOMAIN in .env}
       ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${SITEOPS_CADDYFILE:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro
       - static_files:/srv/static:ro
       - caddy_data:/data
       - caddy_config:/config

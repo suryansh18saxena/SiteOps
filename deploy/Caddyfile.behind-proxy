@@ -1,0 +1,49 @@
+# SiteOps behind another reverse proxy on the same host (for a server whose ports 80/443
+# are shared with other sites). The outer proxy terminates HTTPS and must send Host,
+# X-Forwarded-For and X-Forwarded-Proto. Use it by setting in .env:
+#   SITEOPS_CADDYFILE=./deploy/Caddyfile.behind-proxy
+#   SITEOPS_HTTP_PORT=127.0.0.1:8090     (keep it on loopback: forwarded headers are trusted)
+#   SITEOPS_HTTPS_PORT=127.0.0.1:8453    (unused)
+{
+	auto_https off
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# API, agent + browser WebSockets, Django admin, agent installer, health probe.
+	@backend path /api/* /ws/* /admin /admin/* /install.sh /agent/* /healthz
+	handle @backend {
+		reverse_proxy backend:8000 {
+			# One address only, as in the standalone set-up (SITEOPS_NUM_PROXIES=1).
+			header_up X-Forwarded-For {client_ip}
+		}
+	}
+
+	# Django admin's static files (collected by the backend container at start-up).
+	handle_path /static/* {
+		root * /srv/static
+		file_server
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

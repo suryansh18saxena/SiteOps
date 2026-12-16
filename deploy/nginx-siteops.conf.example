@@ -1,0 +1,41 @@
+# Host nginx in front of SiteOps on a shared server (see deploy/Caddyfile.behind-proxy).
+# Replace ops.example.com, then get the certificate with:
+#   certbot certonly --webroot -w /var/www/siteops-acme -d ops.example.com
+map $http_upgrade $siteops_connection {
+    default upgrade;
+    ''      '';
+}
+
+server {
+    listen 80;
+    server_name ops.example.com;
+
+    location /.well-known/acme-challenge/ { root /var/www/siteops-acme; }
+    location / { return 301 https://ops.example.com$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    server_name ops.example.com;
+    ssl_certificate     /etc/letsencrypt/live/ops.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ops.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    server_tokens off;
+    client_max_body_size 4m;
+    access_log /var/log/nginx/siteops-access.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $siteops_connection;
+        # Agents, live logs and terminals hold WebSockets open.
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_buffering off;
+    }
+}
