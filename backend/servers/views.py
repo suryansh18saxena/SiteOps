@@ -76,12 +76,17 @@ AGENT_FILES = {
 def agent_file(request, name: str):
     """Serve the agent installer/sources. Public on purpose: they hold no secrets and a
     new server has no credentials yet when it downloads them."""
-    if name not in AGENT_FILES:
+    # The path is built from the allowlist's own key, so nothing from the URL ever
+    # reaches the filesystem (no "../" tricks, whatever the URL pattern allows).
+    for filename, content_type in AGENT_FILES.items():
+        if filename == name:
+            break
+    else:
         raise Http404
-    path = Path(settings.AGENT_SOURCE_DIR) / name
+    path = Path(settings.AGENT_SOURCE_DIR) / filename
     if not path.is_file():
         raise Http404
-    return HttpResponse(path.read_bytes(), content_type=AGENT_FILES[name])
+    return HttpResponse(path.read_bytes(), content_type=content_type)
 
 
 class ServerListCreateView(APIView):
@@ -197,6 +202,7 @@ class ServerDetailView(APIView):
 
     def delete(self, request, server_id):
         server = get_object_or_404(Server, pk=server_id)
+        server_pk = server.pk  # the stored key: server.delete() clears server.pk
         name = server.name
         sites = server.sites.count()
         with transaction.atomic():
@@ -208,7 +214,7 @@ class ServerDetailView(APIView):
                 detail=f"Removed server {name} ({sites} site{'s' if sites != 1 else ''})",
             )
             server.delete()
-        kick_agent(server_id)
+        kick_agent(server_pk)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

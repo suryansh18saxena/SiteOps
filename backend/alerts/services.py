@@ -116,6 +116,8 @@ def get_certificate_expiry(hostname: str, port: int = 443, timeout: float = 5.0)
     it could not be fetched. Bounded by `timeout`; never raises on network errors.
     """
     context = ssl.create_default_context()
+    # Already the default since Python 3.10; set explicitly so it cannot regress.
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with socket.create_connection((hostname, port), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=hostname) as tls:
