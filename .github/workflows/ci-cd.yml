@@ -161,7 +161,9 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - name: Type check
-        run: npx tsc --noEmit
+        # `next typegen` writes the route types (PageProps, LayoutProps) that a fresh
+        # checkout does not have yet; `next build` would make them too, but runs later.
+        run: npm run typecheck
       - name: Lint
         run: npx eslint --max-warnings 0
       - name: Known vulnerabilities in runtime dependencies
@@ -174,7 +176,7 @@ jobs:
 
   # ── images: build, test the whole stack end to end, then publish ────────────────────
   images:
-    name: Build images + end-to-end test${{ github.event_name != 'pull_request' && ' + publish' || '' }}
+    name: Build images + end-to-end test
     needs: [lint, backend, agent, frontend]
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -60,16 +60,21 @@ RESULT_FAILURE = "failure"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
-def _require_name(data, field: str) -> str:
+def _name_error(data, field: str) -> str | None:
+    """Why `data[field]` is not a valid container/project/tag name, or None if it is.
+
+    Returns the message instead of raising it: the text sent back to the client is
+    always one of these fixed strings, never the text of an arbitrary exception.
+    """
     value = data.get(field)
     if value is None or value == "":
-        raise ValueError(f"{field} is required")
+        return f"{field} is required"
     if not isinstance(value, str) or not _NAME_RE.match(value):
-        raise ValueError(
+        return (
             f"{field} must be 1-128 characters of letters, digits, '.', '_' or '-' "
             "and start with a letter or digit"
         )
-    return value
+    return None
 
 
 class _Reject(Exception):
@@ -95,6 +100,8 @@ class BaseActionView(View):
 
     Subclasses set `command_type` (the agent message type from CONTRACTS.md),
     `action_name` (recorded in the audit log) and implement `build_payload`.
+    Every field listed in `name_fields` is validated with `_NAME_RE` before
+    `build_payload` runs.
     """
 
     http_method_names = ["post", "options"]
@@ -102,6 +109,7 @@ class BaseActionView(View):
     command_type: str = ""
     action_name: str = ""
     timeout: float = 30
+    name_fields: tuple[str, ...] = ()
 
     @classmethod
     def as_view(cls, **initkwargs):
@@ -147,10 +155,11 @@ class BaseActionView(View):
         except (Server.DoesNotExist, ValueError, TypeError, ValidationError):
             raise _Reject({"ok": False, "error": "server not found", "code": "server_not_found"}, 404)
 
-        try:
-            payload = self.build_payload(data)
-        except ValueError as exc:
-            raise _Reject({"ok": False, "error": str(exc), "code": "invalid"}, 400)
+        for field in self.name_fields:
+            message = _name_error(data, field)
+            if message:
+                raise _Reject({"ok": False, "error": message, "code": "invalid"}, 400)
+        payload = self.build_payload(data)
 
         return drf_request.user, server, payload
 
@@ -209,8 +218,10 @@ class RestartContainerView(BaseActionView):
     command_type = "restart_container"
     action_name = "restart_container"
 
+    name_fields = ("container",)
+
     def build_payload(self, data) -> dict:
-        return {"container": _require_name(data, "container")}
+        return {"container": data["container"]}
 
 
 class DeployView(BaseActionView):
@@ -218,8 +229,10 @@ class DeployView(BaseActionView):
     action_name = "deploy"
     timeout = 120  # image pulls are slow
 
+    name_fields = ("compose_project",)
+
     def build_payload(self, data) -> dict:
-        return {"compose_project": _require_name(data, "compose_project")}
+        return {"compose_project": data["compose_project"]}
 
 
 class NginxReloadView(BaseActionView):
@@ -235,8 +248,7 @@ class RollbackView(BaseActionView):
     action_name = "rollback"
     timeout = 120
 
+    name_fields = ("compose_project", "target_tag")
+
     def build_payload(self, data) -> dict:
-        return {
-            "compose_project": _require_name(data, "compose_project"),
-            "target_tag": _require_name(data, "target_tag"),
-        }
+        return {"compose_project": data["compose_project"], "target_tag": data["target_tag"]}

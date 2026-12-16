@@ -18,7 +18,7 @@ tag v1.2.3     ─► (all of the above) ─► publish images ─► GitHub rel
 | CI/CD | `.github/workflows/ci-cd.yml` | pull requests, pushes to `master`, tags `v*.*.*` |
 | Deploy | `.github/workflows/deploy.yml` | called by CI/CD, or by hand (deploy any version, roll back) |
 | CodeQL | `.github/workflows/codeql.yml` | pull requests, `master`, weekly |
-| Dependabot | `.github/dependabot.yml` | weekly update PRs (pip, npm, Docker, Actions) |
+| Dependabot | `.github/dependabot.yml` | monthly update PRs (pip, npm, Docker, Actions) |
 
 ## What each stage checks
 

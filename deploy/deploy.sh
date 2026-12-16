@@ -98,8 +98,14 @@ fi
 
 # -- 2. pull, then switch ---------------------------------------------------------------
 set_env SITEOPS_VERSION "${TARGET}"
+pull_args=(--quiet)
+if docker image inspect "$(get_env SITEOPS_BACKEND_IMAGE):${TARGET}" \
+        "$(get_env SITEOPS_FRONTEND_IMAGE):${TARGET}" >/dev/null 2>&1; then
+    # Already on this host (an earlier deploy, or copied with `docker save | docker load`).
+    pull_args+=(--policy missing)
+fi
 log "pulling images"
-if ! compose pull --quiet; then
+if ! compose pull "${pull_args[@]}"; then
     set_env SITEOPS_VERSION "${CURRENT}"
     record "${TARGET}" "${CURRENT}" "pull-failed"
     die "could not pull ${TARGET}; nothing was changed"
@@ -108,7 +114,10 @@ fi
 log "starting ${TARGET} and waiting for health checks (up to ${WAIT_TIMEOUT}s)"
 if compose up -d --no-build --remove-orphans --wait --wait-timeout "${WAIT_TIMEOUT}"; then
     record "${TARGET}" "${CURRENT}" "ok"
-    docker image prune -f >/dev/null 2>&1 || true
+    # Only SiteOps images (labelled by CI): the host may run other projects too.
+    for title in "SiteOps control plane" "SiteOps web app"; do
+        docker image prune -f --filter "label=org.opencontainers.image.title=${title}" >/dev/null 2>&1 || true
+    done
     log "deployed ${TARGET}"
     exit 0
 fi

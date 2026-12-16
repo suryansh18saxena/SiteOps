@@ -116,7 +116,7 @@ jobs:
         # Values are expanded on the runner on purpose (all validated above).
         run: |
           # shellcheck disable=SC2029
-          tar czf - docker-compose.prod.yml deploy/Caddyfile deploy/deploy.sh \
+          tar czf - docker-compose.prod.yml deploy/Caddyfile deploy/Caddyfile.behind-proxy deploy/deploy.sh \
             | ssh siteops-target "mkdir -p '$DEPLOY_PATH' && tar xzf - -C '$DEPLOY_PATH' && chmod +x '$DEPLOY_PATH/deploy/deploy.sh'"
 
       - name: Deploy (backup → pull → start → health checks → automatic rollback on failure)

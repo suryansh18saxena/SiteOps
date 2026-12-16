@@ -1,28 +1,58 @@
-# Weekly dependency update pull requests. Each one goes through the full CI pipeline
-# (tests + end-to-end stack test) before it can be merged.
+# Dependency update pull requests, once a month. Each one goes through the full CI
+# pipeline (tests + end-to-end stack test) before it can be merged.
+#
+# Security fixes are separate: with "Dependabot security updates" turned on
+# (Settings → Code security), a PR for a known vulnerability opens right away,
+# whatever this schedule says.
+#
+# Minor and patch updates are grouped into one PR per ecosystem. Major updates (which
+# can break things) arrive one PR each, so they can be reviewed on their own.
 version: 2
 updates:
   - package-ecosystem: pip
     directory: /backend
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 5
     groups:
       python-minor-and-patch:
         update-types: [minor, patch]
+
   - package-ecosystem: pip
     directory: /agent
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 3
+    groups:
+      agent-dependencies:
+        patterns: ["*"]
+
   - package-ecosystem: npm
     directory: /frontend
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 5
     groups:
       npm-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Must match the Node.js major version the app runs on (node:22 in the Dockerfile
+      # and CI); upgrade it together with Node, not on its own.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: docker
     directories: [/backend, /frontend]
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 3
+    ignore:
+      # Runtime major versions (Python, Node.js) are upgraded on purpose, together with
+      # CI and the docs, not by a bot. Patch releases of the same major still arrive.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: github-actions
     directory: /
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     groups:
       actions:
         patterns: ["*"]

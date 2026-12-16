@@ -46,7 +46,7 @@ Backend deps are in `backend/requirements.txt` (runtime) and `backend/requiremen
 ```bash
 cd backend && ./venv/bin/pytest          # control plane
 cd agent && ../backend/venv/bin/python -m pytest  # agent (pytest lives in the backend venv)
-cd frontend && npx tsc --noEmit && npx eslint
+cd frontend && npm run typecheck && npx eslint
 backend/venv/bin/ruff check .            # lint (from the repo root)
 
 # The whole production stack, end to end (needs Docker; what CI runs):
