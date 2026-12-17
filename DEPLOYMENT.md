@@ -94,7 +94,7 @@ pulls the version, waits for every health check and starts the previous version 
 if the new one does not come up:
 
 ```bash
-deploy/deploy.sh 1.4.0        # upgrade to a released version
+deploy/deploy.sh sha-3f2a9c1  # upgrade to a published version
 deploy/deploy.sh --rollback   # back to the version before the current one
 ```
 
