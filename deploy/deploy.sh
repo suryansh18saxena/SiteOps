@@ -104,8 +104,18 @@ if docker image inspect "$(get_env SITEOPS_BACKEND_IMAGE):${TARGET}" \
     # Already on this host (an earlier deploy, or copied with `docker save | docker load`).
     pull_args+=(--policy missing)
 fi
+# Only what SiteOps publishes: postgres, redis and caddy stay as they are, so a deploy
+# neither restarts the database nor depends on Docker Hub.
+pull() {
+    local attempt
+    for attempt in 1 2 3; do
+        if compose pull "${pull_args[@]}" backend worker beat frontend; then return 0; fi
+        [ "${attempt}" -eq 3 ] || { log "pull failed, trying again"; sleep $((attempt * 10)); }
+    done
+    return 1
+}
 log "pulling images"
-if ! compose pull "${pull_args[@]}"; then
+if ! pull; then
     set_env SITEOPS_VERSION "${CURRENT}"
     record "${TARGET}" "${CURRENT}" "pull-failed"
     die "could not pull ${TARGET}; nothing was changed"

@@ -11,9 +11,8 @@ Celery worker + scheduler, web app, HTTPS reverse proxy). See [DEPLOYMENT.md](DE
 
 ## CI/CD
 
-GitHub Actions tests every pull request, builds the Docker images, runs the whole
-production stack end to end, publishes images to GHCR from `master` and release tags,
-and deploys to staging/production over SSH with automatic rollback. See [CICD.md](CICD.md).
+Every push to `master` is tested, built and deployed to the server, with automatic
+rollback if the new version is unhealthy. See [CICD.md](CICD.md).
 
 ## Dev setup
 
