@@ -18,7 +18,7 @@ Backend apps, one per feature, already created and wired into
 
 | App | Owns |
 |---|---|
-| `accounts` | Login, 2FA (django-otp), roles (admin/viewer), step-up re-auth |
+| `accounts` | Workspaces (tenants) + sign-up, login, 2FA (django-otp), roles (admin/viewer), step-up re-auth |
 | `servers` | `Server` model (**already created**, don't duplicate), enrollment API, agent WebSocket consumer, `agent_registry` |
 | `sitesapp` | `Site`/container model, auto-discovery (consumes Docker events forwarded by the agent) |
 | `actions` | Allowlisted one-click actions (restart, compose pull && up -d, nginx reload, rollback) |
@@ -29,8 +29,10 @@ Backend apps, one per feature, already created and wired into
 
 Already built for you (do not rebuild, import/extend instead):
 - `accounts.models.User` — custom user, has `.role` (`admin`/`viewer`). `AUTH_USER_MODEL` is already set.
-- `servers.models.Server` — `id` (UUID), `name`, `hostname`, `status`, `enrollment_token_hash`,
-  `auth_token_hash`, `last_seen_at`, `created_by`, `created_at`.
+- `accounts.models.Workspace` — the tenant; `User.workspace`. See "Workspaces and sign-up" below:
+  **every** query in a request/consumer path must be workspace-scoped.
+- `servers.models.Server` — `id` (UUID), `workspace`, `name` (unique per workspace), `hostname`,
+  `status`, `enrollment_token_hash`, `auth_token_hash`, `last_seen_at`, `created_by`, `created_at`.
 - `servers.agent_registry` — the API every feature uses to talk to a connected agent (see below).
 - `controlplane/asgi.py` routes `websocket` to the combined `servers`/`logstream`/`terminal`
   routing modules (see "WebSocket routing" below) — don't touch `asgi.py` itself.
@@ -53,7 +55,9 @@ result = await send_command(
 ```
 
 Raises `ConnectionError` if the agent isn't connected, `asyncio.TimeoutError` if it doesn't
-reply in time. The `servers` feature build implements the consumer that registers/unregisters
+reply in time. A `command_result` only resolves the command if it comes from the agent of the
+server the command was sent to. `send_command` itself does not check workspaces: look the server
+up with `Server.objects.for_user(user)` first. The `servers` feature build implements the consumer that registers/unregisters
 connections in `agent_registry` and resolves pending commands when a `command_result` arrives.
 
 ## WebSocket message envelope (control plane <-> agent)
@@ -110,8 +114,9 @@ in your own tests rather than waiting:
   message, to create/update a `Site` for auto-discovery. `servers`: call it, don't implement
   discovery logic yourself. `sitesapp`: implement it, and in your own tests call it directly
   rather than standing up a WebSocket.
-- `audit.services.log_action(actor, action, server=None, site=None, result="success", detail="")`
-  — owned by `audit`. Called by `accounts` (login/logout), `actions` (every action),
+- `audit.services.log_action(actor, action, server=None, site=None, result="success", detail="", workspace=None)`
+  — owned by `audit`. The entry's workspace is `workspace` if given, else the actor's, else the
+  server's/site's, else none (then no workspace's audit log lists it). Called by `accounts` (login/logout), `actions` (every action),
   `terminal` (session open/close) after anything state-changing. `audit`: implement it to
   create an append-only log row. Everyone else: call it, and mock it in your own tests.
 
@@ -128,10 +133,13 @@ The agent's connection is owned by `servers.AgentConsumer`. When it receives a `
 `terminal_data` message from the agent, it forwards it via the channel layer to a group —
 it does not need to know who's listening:
 - logs: `channel_layer.group_send(f"logs_{server_id}", {"type": "log.chunk", **payload})`
-- terminal: `channel_layer.group_send(f"terminal_{session_id}", {"type": "terminal.data", **payload})`
+- terminal: `channel_layer.group_send(agent_registry.terminal_group(server_id, session_id), {"type": "terminal.data", **payload})`
+  (`terminal_group` hashes server id + session id, so an agent can only feed terminal sessions on
+  its own server; agents are run by tenants and are not trusted across workspaces)
 
 `logstream`'s and `terminal`'s browser-facing consumers `group_add` themselves to the matching
-group on connect (`logs_<server_id>` / `terminal_<session_id>`) and define a handler method
+group on connect (`logs_<server_id>` / `terminal_group(server_id, session_id)`), only after checking
+the server is in the user's workspace, and define a handler method
 matching the `type` (`log_chunk` -> `async def log_chunk(self, event)`, same pattern for
 `terminal_data`). This is a naming convention, not a function call — build your side
 independently and it'll line up.
@@ -311,12 +319,15 @@ and write an audit entry (`server_disconnect`, `server_reenroll`, `server_remove
 ## Accounts, alerts and site management API (added after the first pass)
 
 Accounts (`/api/accounts/`):
-- `GET me/` and every user object: `{id, username, email, role, is_active, last_login, date_joined, two_factor_enabled}`.
+- `GET me/` and every user object: `{id, username, email, role, is_active, last_login, date_joined, two_factor_enabled,
+  workspace: {id, name} | null}` (null only for a Django superuser outside every workspace).
 - `POST password/` `{current_password, new_password}` -> 204 (keeps this session, ends the others).
 - `POST 2fa/setup/` -> `{otpauth_url, secret, qr_svg}`; `POST 2fa/verify/` `{token}`; `POST 2fa/disable/` (fresh re-auth).
-- `GET users/` (admin); `POST users/` `{username, email?, role, password}` (admin + fresh re-auth).
+- `GET users/` (admin; own workspace only); `POST users/` `{username, email?, role, password}` (admin + fresh
+  re-auth; the new user joins the admin's workspace; usernames are global and case-insensitively unique).
 - `PATCH users/<id>/` any of `{email, role, is_active, password, reset_two_factor}`; `DELETE users/<id>/`
-  (admin + fresh re-auth). An admin can't demote, deactivate or delete their own account. A user with
+  (admin + fresh re-auth; another workspace's user id -> 404). An admin can't demote, deactivate or delete their
+  own account. A user with
   recorded terminal sessions can't be deleted (409): deactivate instead.
 - `login/`, `reauth/`, `2fa/verify/` and `password/` share the `auth` throttle (default 20/min, 429 when exceeded).
 
@@ -326,7 +337,7 @@ Alerts (`/api/alerts/`):
 - `POST <id>/ack/` (admin) marks an alert acknowledged.
 - Kinds: `server_stale`, `agent_disconnected`, `resource_threshold`, `ssl_expiry`, `site_down`,
   `site_unhealthy`, `site_http`. A push is sent when an alert opens and again when it clears
-  (`ALERTS_NOTIFY_RECOVERY`).
+  (`ALERTS_NOTIFY_RECOVERY`), only to the push subscriptions of active users in the alert's workspace.
 
 Sites (`/api/sites/<id>/`):
 - `Site.domain` (in every site object): public hostname, set from the label `siteops.domain` or by an admin.
@@ -336,3 +347,86 @@ Terminal recordings are stored as `terminal.TerminalRecordingChunk` rows (one pe
 `TerminalSession.events` / `.transcript` read them (plus the legacy `recording` text field).
 
 `GET /healthz` (no auth) -> 200 when Postgres and Redis answer, else 503.
+
+## Workspaces and sign-up
+
+### Model
+
+- `accounts.Workspace` — `{id, name (CharField 100), created_at}`: one tenant.
+- `User.workspace` — FK, `PROTECT`, related_name `members`. Nullable in the DB only for Django
+  superusers / legacy rows. A **non-superuser without a workspace has no API access at all**: the
+  project-wide DRF authentication class `accounts.authentication.WorkspaceSessionAuthentication`
+  treats them as logged out (403 everywhere), and login refuses them (403). A superuser without a
+  workspace is let in but sees an empty world. `User.objects.create_superuser` (so
+  `manage.py createsuperuser`) attaches the superuser to the oldest workspace, creating "Default"
+  if there is none.
+- Owned by a workspace: `servers.Server.workspace` (non-null, `CASCADE`); through the server:
+  `Site`, `ServerMetricSample`, `SiteMetricSample`, the agent connection and its log/terminal
+  groups. `alerts.Alert.workspace` (non-null, set from the server/site in `save()` if omitted).
+  `audit.AuditLogEntry.workspace` and `terminal.TerminalSession.workspace` (nullable, `SET_NULL`;
+  a session keeps it after its server is removed). Dashboards stay owner-scoped.
+- `Server.name` is unique per workspace (`UniqueConstraint(workspace, name)`): two workspaces may
+  both have a "web-1". Open alerts are unique per `(workspace, kind, key)`.
+- Migration: `accounts.0004_default_workspace` creates the workspace **`theangaarlabs`** (also on
+  an empty database) and assigns to it every existing user, server, alert, audit entry and
+  terminal session.
+
+### Scoping rule (every app)
+
+Never look up a tenant-owned row with a bare `Model.objects...` in a view, serializer, consumer or
+service that runs for a user. Every owned model's manager has `for_user(user)` /
+`for_workspace(workspace_id)` (`accounts.tenancy.WorkspaceScopedQuerySet`), and
+`accounts.tenancy.scoped_or_404(model_or_queryset, user, **lookup)` replaces `get_object_or_404`:
+
+```python
+servers = Server.objects.for_user(request.user)          # lists: only the caller's workspace
+server = scoped_or_404(Server, request.user, pk=server_id)  # another workspace's id -> 404
+```
+
+- Lists return only the caller's workspace; another workspace's id is **404** (never 403, so ids
+  can't be probed) — the same as an id that doesn't exist. Metrics queries silently drop foreign ids.
+- Actions (`server_id` in the body) -> 404 `server_not_found`, and nothing is sent to the agent.
+- WebSockets: `ws/logs/<server_id>/<container>/` closes with **4404** before accepting when the
+  server isn't in the user's workspace; `ws/terminal/<server_id>/` behaves exactly as for an
+  unknown server (accepts, sends `{"type":"error","detail":"Unknown server."}`, closes **4404**);
+  no command reaches the agent and no session is recorded.
+- `GET /api/terminal/preflight/?server=<uuid>` (optional param) -> 404 unless the server is in the
+  caller's workspace.
+- Celery checks run across all workspaces but keep them apart: an alert takes its server's
+  workspace, de-duplication is per workspace (two workspaces watching the same hostname get one
+  alert each; the hostname is fetched once), and pushes go only to that workspace's subscriptions
+  (`alerts.services.notify_workspace` / `notify_new_alert` / `notify_recovered`; there is no
+  "push to everyone").
+- The Django admin (`/admin/`, superusers only) is the one place that sees every workspace.
+
+### Endpoints
+
+```
+GET  /api/accounts/signup/      (no auth)  -> {"open": true|false}
+POST /api/accounts/signup/      (no auth)  {workspace_name, username, email, password}
+       -> 201 + the same user object as GET /api/accounts/me/ (role "admin", its new workspace)
+PATCH /api/accounts/workspace/  (admin + fresh re-auth) {name} -> 200 {id, name}
+```
+
+- Sign-up creates the workspace and its first user as **admin**, logs them in (session cookie, like
+  login), marks fresh auth like a password login, and writes the audit entry `signup`. CSRF is
+  handled as for login (DRF only checks CSRF for an already-authenticated session; send the
+  `X-CSRFToken` header as `apiFetch` does anyway).
+- Validation -> 400 with DRF field errors (`{"username": ["..."]}`): `workspace_name` 1-100 chars
+  after trimming; `username` Django-valid (letters, digits, `@.+-_`, <= 150) and unique across the
+  whole system, case-insensitively; `email` valid and required; `password` through
+  `AUTH_PASSWORD_VALIDATORS` (errors under `password`).
+- `SITEOPS_ALLOW_SIGNUP` (env, default true) false -> POST 403 `{"detail": "Sign-up is closed."}`.
+- Throttle scope `signup`, per client IP (also for a logged-in caller), default `5/hour`
+  (`SITEOPS_SIGNUP_THROTTLE`); every POST counts, including rejected ones; exceeding it -> 429.
+  `GET` is not throttled.
+- Workspace rename: `name` 1-100 chars after trimming (400 otherwise); viewer -> 403; stale
+  session -> 403 `reauth_required`; audit `workspace_rename`.
+
+## Outbound checks (website and certificate)
+
+`alerts.services.check_http` and `get_certificate_expiry` resolve the site's domain once and
+refuse it (no connection made) when any resolved address is not globally routable, then
+connect to that checked address with the domain as TLS SNI/Host. Redirects are not
+followed; any status below 500 counts as up. `SITEOPS_ALLOW_PRIVATE_CHECKS=true` lifts the
+address check (single-team installs monitoring internal sites only).

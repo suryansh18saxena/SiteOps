@@ -37,5 +37,13 @@ CELERY_TASK_ALWAYS_EAGER = True
 
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
-# Tests log in far more often than a person would; don't let the auth throttle flake them.
-REST_FRAMEWORK = {**REST_FRAMEWORK, "DEFAULT_THROTTLE_RATES": {"auth": "10000/min"}}  # noqa: F405
+# Tests log in (and sign up) far more often than a person would; don't let the throttles
+# flake them. accounts/test_signup.py overrides the signup rate to prove it triggers.
+REST_FRAMEWORK = {  # noqa: F405
+    **REST_FRAMEWORK,  # noqa: F405
+    "DEFAULT_THROTTLE_RATES": {"auth": "10000/min", "signup": "10000/min"},
+}
+
+# Fixtures built with model_bakery land in one shared workspace unless a test says
+# otherwise (controlplane/testing.py); the cross-tenant tests build their own.
+BAKER_CUSTOM_CLASS = "controlplane.testing.WorkspaceBaker"

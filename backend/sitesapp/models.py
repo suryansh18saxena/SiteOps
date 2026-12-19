@@ -1,6 +1,15 @@
 from django.db import models
 
+from accounts.tenancy import WorkspaceScopedQuerySet
 from servers.models import Server
+
+
+class SiteQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "server__workspace"
+
+
+class SiteMetricSampleQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "site__server__workspace"
 
 
 class Site(models.Model):
@@ -32,6 +41,8 @@ class Site(models.Model):
     health = models.CharField(max_length=32, blank=True, default="")
     restart_count = models.IntegerField(default=0)
 
+    objects = SiteQuerySet.as_manager()
+
     class Meta:
         # One row per (server, container) so a start/stop event updates the
         # same Site in place instead of creating duplicates.
@@ -54,6 +65,8 @@ class SiteMetricSample(models.Model):
     mem_bytes = models.FloatField(null=True)
     net_rx_bps = models.FloatField(null=True)
     net_tx_bps = models.FloatField(null=True)
+
+    objects = SiteMetricSampleQuerySet.as_manager()
 
     class Meta:
         indexes = [models.Index(fields=["site", "ts"], name="sitemetric_site_ts")]

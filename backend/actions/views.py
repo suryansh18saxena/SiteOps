@@ -151,7 +151,9 @@ class BaseActionView(View):
         if not server_id:
             raise _Reject({"ok": False, "error": "server_id is required", "code": "invalid"}, 400)
         try:
-            server = Server.objects.get(pk=server_id)
+            # Another workspace's server is "not found", exactly like an unknown id,
+            # and no command is ever sent to its agent.
+            server = Server.objects.for_user(drf_request.user).get(pk=server_id)
         except (Server.DoesNotExist, ValueError, TypeError, ValidationError):
             raise _Reject({"ok": False, "error": "server not found", "code": "server_not_found"}, 404)
 

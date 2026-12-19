@@ -18,10 +18,10 @@ from rest_framework.permissions import IsAuthenticated
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
-from django.db import transaction
-from django.shortcuts import get_object_or_404
+from django.db import IntegrityError, transaction
 
 from accounts.permissions import FreshAuthRequired, IsAdmin, IsAdminOrReadOnly
+from accounts.tenancy import scoped_or_404
 
 from .metrics import SERVER_METRICS, Window, metrics_response, parse_query
 from .models import Server, ServerMetricSample
@@ -91,25 +91,33 @@ def agent_file(request, name: str):
 
 
 class ServerListCreateView(APIView):
-    """GET: list servers (any authenticated user). POST: add a server (admins only)."""
+    """GET: the workspace's servers (any member). POST: add one to it (admins only)."""
 
     permission_classes = [IsAdminOrReadOnly]
 
     def get(self, request):
-        servers = Server.objects.order_by("name")
+        servers = Server.objects.for_user(request.user).order_by("name")
         return Response(ServerSerializer(servers, many=True).data)
 
     def post(self, request):
-        serializer = AddServerSerializer(data=request.data)
+        workspace_id = request.user.workspace_id
+        if workspace_id is None:  # a superuser outside every workspace
+            return Response({"detail": "You don't belong to a workspace."}, status=status.HTTP_400_BAD_REQUEST)
+        serializer = AddServerSerializer(data=request.data, context={"workspace_id": workspace_id})
         serializer.is_valid(raise_exception=True)
 
         token = generate_token()
-        server = serializer.save(
-            created_by=request.user,
-            status=Server.Status.PENDING,
-            enrollment_token_hash=hash_token(token),
-            enrollment_expires_at=timezone.now() + ENROLLMENT_TOKEN_TTL,
-        )
+        try:
+            with transaction.atomic():
+                server = serializer.save(
+                    workspace_id=workspace_id,
+                    created_by=request.user,
+                    status=Server.Status.PENDING,
+                    enrollment_token_hash=hash_token(token),
+                    enrollment_expires_at=timezone.now() + ENROLLMENT_TOKEN_TTL,
+                )
+        except IntegrityError:  # same name added concurrently
+            raise ValidationError({"name": ["server with this name already exists."]})
         _log_action(request.user, "server_add", server=server, detail=f"Added server {server.name}")
 
         base_url = _public_base_url(request)
@@ -128,8 +136,9 @@ class ServerListCreateView(APIView):
 class ServerMetricsView(APIView):
     """GET /api/servers/metrics/?metric=<m>&range=<r>[&server=<uuid>]...
 
-    Downsampled history of one metric for the given servers (all servers if no
-    `server` param). See CONTRACTS.md "Metrics history & dashboards".
+    Downsampled history of one metric for the given servers (all of the workspace's
+    servers if no `server` param; other workspaces' ids are simply absent). See
+    CONTRACTS.md "Metrics history & dashboards".
     """
 
     permission_classes = [IsAuthenticated]
@@ -143,7 +152,7 @@ class ServerMetricsView(APIView):
             except (ValueError, AttributeError):
                 raise ValidationError({"server": f"Invalid server id: {raw!r}."})
 
-        servers = Server.objects.order_by("name")
+        servers = Server.objects.for_user(request.user).order_by("name")
         if ids:
             servers = servers.filter(pk__in=ids)
         owners = list(servers.values_list("id", "name"))
@@ -199,10 +208,10 @@ class ServerDetailView(APIView):
         return [IsAuthenticated()]
 
     def get(self, request, server_id):
-        return Response(ServerSerializer(get_object_or_404(Server, pk=server_id)).data)
+        return Response(ServerSerializer(scoped_or_404(Server, request.user, pk=server_id)).data)
 
     def delete(self, request, server_id):
-        server = get_object_or_404(Server, pk=server_id)
+        server = scoped_or_404(Server, request.user, pk=server_id)
         server_pk = server.pk  # the stored key: server.delete() clears server.pk
         name = server.name
         sites = server.sites.count()
@@ -225,7 +234,7 @@ class ServerDisconnectView(APIView):
     permission_classes = [IsAdmin, FreshAuthRequired]
 
     def post(self, request, server_id):
-        server = get_object_or_404(Server, pk=server_id)
+        server = scoped_or_404(Server, request.user, pk=server_id)
         revoke_credentials(server)
         kick_agent(server.id)
         _log_action(request.user, "server_disconnect", server=server, detail=f"Disconnected server {server.name}")
@@ -242,7 +251,7 @@ class ServerEnrollView(APIView):
     permission_classes = [IsAdmin, FreshAuthRequired]
 
     def post(self, request, server_id):
-        server = get_object_or_404(Server, pk=server_id)
+        server = scoped_or_404(Server, request.user, pk=server_id)
         token = generate_token()
         Server.objects.filter(pk=server.pk).update(
             auth_token_hash="",

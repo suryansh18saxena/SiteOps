@@ -3,10 +3,10 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
 from accounts.permissions import IsAdmin
+from accounts.tenancy import scoped_or_404
 from audit.services import log_action
 
 from . import services
@@ -93,14 +93,16 @@ class TestPushView(APIView):
 
 
 class AlertListView(APIView):
-    """GET /api/alerts/?state=open|resolved|all[&server=<uuid>] — newest first, at most 200.
+    """GET /api/alerts/?state=open|resolved|all[&server=<uuid>] — the caller's workspace
+    only, newest first, at most 200.
 
     Response: ``{"open": <count of open alerts>, "unacknowledged": <count>, "results": [...]}``.
     """
 
     def get(self, request):
         state = request.query_params.get("state", "open")
-        alerts = Alert.objects.select_related("server", "site", "acknowledged_by")
+        scoped = Alert.objects.for_user(request.user)
+        alerts = scoped.select_related("server", "site", "acknowledged_by")
         if state == "open":
             alerts = alerts.filter(resolved_at__isnull=True)
         elif state == "resolved":
@@ -112,7 +114,7 @@ class AlertListView(APIView):
                 alerts.exists()
             except Exception:  # malformed uuid
                 alerts = Alert.objects.none()
-        open_alerts = Alert.objects.filter(resolved_at__isnull=True)
+        open_alerts = scoped.filter(resolved_at__isnull=True)
         return Response(
             {
                 "open": open_alerts.count(),
@@ -123,12 +125,12 @@ class AlertListView(APIView):
 
 
 class AlertAcknowledgeView(APIView):
-    """POST /api/alerts/<id>/ack/ — mark an open alert as seen (admins)."""
+    """POST /api/alerts/<id>/ack/ — mark an open alert as seen (admins; own workspace, else 404)."""
 
     permission_classes = [IsAdmin]
 
     def post(self, request, alert_id):
-        alert = get_object_or_404(Alert, pk=alert_id)
+        alert = scoped_or_404(Alert, request.user, pk=alert_id)
         if alert.acknowledged_at is None:
             alert.acknowledged_at = timezone.now()
             alert.acknowledged_by = request.user

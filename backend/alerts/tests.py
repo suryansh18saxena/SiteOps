@@ -32,7 +32,7 @@ def vapid(settings):
 @pytest.fixture
 def notify():
     """Replace push fan-out so task tests never touch pywebpush."""
-    with mock.patch("alerts.services.notify_all", return_value=0) as patched:
+    with mock.patch("alerts.services.notify_new_alert", return_value=0) as patched:
         yield patched
 
 

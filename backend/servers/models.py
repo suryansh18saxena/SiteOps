@@ -3,6 +3,16 @@ import uuid
 from django.conf import settings
 from django.db import models
 
+from accounts.tenancy import WorkspaceScopedQuerySet
+
+
+class ServerQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "workspace"
+
+
+class ServerMetricSampleQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "server__workspace"
+
 
 class Server(models.Model):
     """A host running the SiteOps agent. Core shared model — other apps (sitesapp,
@@ -15,7 +25,11 @@ class Server(models.Model):
         OFFLINE = "offline", "Offline"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    name = models.CharField(max_length=100, unique=True)
+    # The tenant that owns this server. Sites, metric samples and the agent connection
+    # belong to the same workspace through the server.
+    workspace = models.ForeignKey("accounts.Workspace", on_delete=models.CASCADE, related_name="servers")
+    # Unique within a workspace (two workspaces may both have a "web-1").
+    name = models.CharField(max_length=100)
     hostname = models.CharField(max_length=255, blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
 
@@ -34,6 +48,13 @@ class Server(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = ServerQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["workspace", "name"], name="unique_server_name_per_workspace"),
+        ]
+
     def __str__(self) -> str:
         return self.name
 
@@ -51,6 +72,8 @@ class ServerMetricSample(models.Model):
     net_tx_bps = models.FloatField(null=True)
     disk_read_bps = models.FloatField(null=True)
     disk_write_bps = models.FloatField(null=True)
+
+    objects = ServerMetricSampleQuerySet.as_manager()
 
     class Meta:
         indexes = [models.Index(fields=["server", "ts"], name="servermetric_server_ts")]

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Activity } from "lucide-react";
@@ -151,6 +152,12 @@ export default function LoginPage() {
             </button>
           )}
         </form>
+        <p className="mt-6 text-center text-sm text-muted">
+          New to SiteOps?{" "}
+          <Link href="/signup" className="text-accent hover:underline">
+            Create a workspace
+          </Link>
+        </p>
       </div>
     </main>
   );

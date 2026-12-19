@@ -264,8 +264,9 @@ class AgentConsumer(AsyncJsonWebsocketConsumer):
         if not _GROUP_SAFE.match(session_id):
             logger.warning("agent %s sent terminal_data with invalid session_id", self.server_id)
             return
+        # Bound to this server: an agent can't write into another server's terminal.
         await self.channel_layer.group_send(
-            f"terminal_{session_id}", {**payload, "type": "terminal.data"}
+            agent_registry.terminal_group(self.server_id, session_id), {**payload, "type": "terminal.data"}
         )
 
     _handlers = {

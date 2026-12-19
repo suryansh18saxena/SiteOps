@@ -412,7 +412,7 @@ def test_log_chunk_and_terminal_data_fan_out_to_groups():
         logs_channel = await layer.new_channel()
         term_channel = await layer.new_channel()
         await layer.group_add(f"logs_{server.id}", logs_channel)
-        await layer.group_add("terminal_sess-42", term_channel)
+        await layer.group_add(agent_registry.terminal_group(server.id, "sess-42"), term_channel)
 
         comm = await connect(server)
         await register(comm, token)
@@ -463,7 +463,7 @@ def test_handlers_call_group_send_with_contract_shape():
     run(body)
     assert consumer.channel_layer.group_send.await_args_list == [
         mock.call("logs_sid", {"type": "log.chunk", "container": "c", "lines": ["l"]}),
-        mock.call("terminal_s1", {"type": "terminal.data", "session_id": "s1", "data": "d"}),
+        mock.call(agent_registry.terminal_group("sid", "s1"), {"type": "terminal.data", "session_id": "s1", "data": "d"}),
     ]
 
 

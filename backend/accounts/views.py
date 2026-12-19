@@ -7,24 +7,30 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.settings import api_settings
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 from rest_framework.views import APIView
 
+from django.conf import settings
 from django.contrib.auth import update_session_auth_hash
+from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
-from django.shortcuts import get_object_or_404
 
-from .models import User
+from .authentication import has_api_access
+from .models import User, Workspace
 from .permissions import FreshAuthRequired, IsAdmin, has_fresh_auth, mark_fresh_auth
 from .serializers import (
     ChangePasswordSerializer,
     LoginSerializer,
     OTPVerifySerializer,
     ReauthSerializer,
+    SignupSerializer,
     UserCreateSerializer,
     UserSerializer,
     UserUpdateSerializer,
+    WorkspaceSerializer,
 )
+from .tenancy import scoped_or_404
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +93,19 @@ class LoginView(APIView):
         # Pass the underlying HttpRequest: django-axes annotates/reads it.
         user = authenticate(request._request, username=username, password=password)
         if user is None:
-            log_action(actor=None, action="login_failed", result="failure", detail=f"username={username}")
+            # Goes into the audit log of the account's workspace if the username exists
+            # (its admins should see attacks on it), else into none.
+            target_workspace = User.objects.filter(username=username).values_list("workspace_id", flat=True).first()
+            log_action(
+                actor=None,
+                action="login_failed",
+                result="failure",
+                detail=f"username={username}",
+                workspace=target_workspace,
+            )
             return Response({"detail": "Invalid username or password."}, status=status.HTTP_400_BAD_REQUEST)
-
         devices = list(django_otp.devices_for_user(user, confirmed=True))
+        matched = None
         if devices:
             if not otp_token:
                 return Response({"otp_required": True}, status=status.HTTP_200_OK)
@@ -102,6 +117,16 @@ class LoginView(APIView):
                     {"otp_required": True, "detail": "Invalid 2FA code."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+        if not has_api_access(user):
+            # Checked only once fully authenticated. A non-superuser outside every
+            # workspace could not use any API anyway.
+            log_action(actor=user, action="login_failed", result="failure", detail="no workspace")
+            return Response(
+                {"detail": "This account does not belong to a workspace."}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        if matched is not None:
             auth_login(request, user)
             django_otp.login(request, matched)
         else:
@@ -123,6 +148,80 @@ class LogoutView(APIView):
 class MeView(APIView):
     def get(self, request):
         return Response(UserSerializer(request.user).data)
+
+
+class SignupRateThrottle(SimpleRateThrottle):
+    """``signup`` scope, always keyed by client IP (also for a logged-in caller).
+
+    The rate is read at request time (not import time) so tests can override it.
+    """
+
+    scope = "signup"
+
+    def get_rate(self):
+        return api_settings.DEFAULT_THROTTLE_RATES.get(self.scope)
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
+
+
+class SignupView(APIView):
+    """GET -> {"open": bool}. POST {workspace_name, username, email, password} -> 201 + user.
+
+    Creates a new workspace and its first user (an admin), then logs that user in.
+    Closed when SITEOPS_ALLOW_SIGNUP is false; rate-limited per client IP (`signup`).
+    CSRF: same as login (DRF session auth checks CSRF only for an authenticated caller).
+    """
+
+    permission_classes = [AllowAny]
+
+    def get_throttles(self):
+        return [SignupRateThrottle()] if self.request.method == "POST" else []
+
+    def get(self, request):
+        return Response({"open": bool(settings.SITEOPS_ALLOW_SIGNUP)})
+
+    def post(self, request):
+        if not settings.SITEOPS_ALLOW_SIGNUP:
+            return Response({"detail": "Sign-up is closed."}, status=status.HTTP_403_FORBIDDEN)
+        serializer = SignupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            with transaction.atomic():
+                workspace = Workspace.objects.create(name=data["workspace_name"])
+                user = User(
+                    username=data["username"], email=data["email"], role=User.Role.ADMIN, workspace=workspace
+                )
+                user.set_password(data["password"])
+                user.save()
+        except IntegrityError:  # the same username was taken a moment ago
+            return Response(
+                {"username": ["A user with that username already exists."]}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        auth_login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+        mark_fresh_auth(request)
+        log_action(actor=user, action="signup", result="success", detail=f"created workspace {workspace.name}")
+        return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
+
+
+class WorkspaceView(APIView):
+    """PATCH {name} -> {id, name}: rename your own workspace (admin + fresh re-auth)."""
+
+    permission_classes = [IsAdmin, FreshAuthRequired]
+
+    def patch(self, request):
+        workspace = request.user.workspace
+        if workspace is None:  # a superuser outside every workspace
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        old_name = workspace.name
+        serializer = WorkspaceSerializer(workspace, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        if workspace.name != old_name:
+            log_action(actor=request.user, action="workspace_rename", detail=f"{old_name} -> {workspace.name}")
+        return Response(WorkspaceSerializer(workspace).data)
 
 
 class TwoFactorSetupView(APIView):
@@ -253,7 +352,7 @@ class ChangePasswordView(APIView):
 
 
 class UserListCreateView(APIView):
-    """GET: every account (admins). POST: create one (admin + fresh re-auth)."""
+    """GET: every account of the admin's workspace. POST: create one in it (admin + fresh re-auth)."""
 
     def get_permissions(self):
         if self.request.method == "POST":
@@ -261,27 +360,36 @@ class UserListCreateView(APIView):
         return [IsAdmin()]
 
     def get(self, request):
-        return Response(UserSerializer(User.objects.order_by("username"), many=True).data)
+        users = User.objects.for_user(request.user).select_related("workspace").order_by("username")
+        return Response(UserSerializer(users, many=True).data)
 
     def post(self, request):
         serializer = UserCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
+        if request.user.workspace_id is None:  # a superuser outside every workspace
+            return Response({"detail": "You don't belong to a workspace."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            with transaction.atomic():
+                user = serializer.save(workspace_id=request.user.workspace_id)
+        except IntegrityError:
+            return Response(
+                {"username": ["A user with that username already exists."]}, status=status.HTTP_400_BAD_REQUEST
+            )
         log_action(actor=request.user, action="user_create", detail=f"{user.username} ({user.role})")
         return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
 
 class UserDetailView(APIView):
-    """PATCH / DELETE one account (admin + fresh re-auth).
+    """PATCH / DELETE one account of the admin's own workspace (admin + fresh re-auth).
 
-    An admin cannot demote, deactivate or delete their own account, so there is always
-    at least one working admin.
+    Another workspace's user id is a 404. An admin cannot demote, deactivate or delete
+    their own account, so every workspace always has at least one working admin.
     """
 
     permission_classes = [IsAdmin, FreshAuthRequired]
 
     def patch(self, request, user_id):
-        target = get_object_or_404(User, pk=user_id)
+        target = scoped_or_404(User, request.user, pk=user_id)
         serializer = UserUpdateSerializer(data=request.data, context={"target": target})
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -311,7 +419,7 @@ class UserDetailView(APIView):
         return Response(UserSerializer(target).data)
 
     def delete(self, request, user_id):
-        target = get_object_or_404(User, pk=user_id)
+        target = scoped_or_404(User, request.user, pk=user_id)
         if target.pk == request.user.pk:
             return Response({"detail": "You can't delete your own account."}, status=status.HTTP_400_BAD_REQUEST)
         username = target.username

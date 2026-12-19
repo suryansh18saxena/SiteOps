@@ -53,7 +53,7 @@ class TestLogConsumer:
     def test_connect_sends_initial_batch_from_get_logs(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             canned = {"ok": True, "output": ["line 1", "line 2", "line 3"]}
 
             with patch(
@@ -82,7 +82,7 @@ class TestLogConsumer:
     def test_connect_reports_error_when_agent_offline(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
 
             with patch(
                 "servers.agent_registry.send_command",
@@ -103,7 +103,7 @@ class TestLogConsumer:
     def test_client_can_request_more_history_with_search(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             first_batch = {"ok": True, "output": ["l1"]}
             second_batch = {"ok": True, "output": ["l1", "l2", "ERROR boom"]}
 
@@ -139,7 +139,7 @@ class TestLogConsumer:
     def test_group_send_log_chunk_is_forwarded_to_browser(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             canned = {"ok": True, "output": []}
 
             with patch(
@@ -174,7 +174,7 @@ class TestLogConsumer:
     def test_group_send_log_chunk_for_other_container_is_ignored(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             canned = {"ok": True, "output": []}
 
             with patch(
@@ -206,7 +206,7 @@ class TestLogConsumer:
     def test_string_output_is_split_and_failed_result_reports_error(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             results = [
                 {"ok": True, "output": "a\nb\n"},
                 {"ok": False, "output": "", "error": "no such container"},
@@ -232,7 +232,7 @@ class TestLogConsumer:
     def test_lines_are_clamped_and_bad_messages_report_errors(self):
         async def scenario():
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
 
             with patch(
                 "servers.agent_registry.send_command",
@@ -266,7 +266,7 @@ class TestLogConsumer:
             from channels.layers import get_channel_layer
 
             user = await self._amake_user()
-            server_id = uuid4()
+            server_id = await self._amake_server(user)
             release = asyncio.Event()
 
             async def slow_send_command(**kwargs):
@@ -299,3 +299,23 @@ class TestLogConsumer:
         from channels.db import database_sync_to_async
 
         return await database_sync_to_async(baker.make)("accounts.User")
+
+    @staticmethod
+    async def _amake_server(user):
+        """A server in the user's workspace (the consumer refuses any other)."""
+        from channels.db import database_sync_to_async
+
+        server = await database_sync_to_async(baker.make)("servers.Server", workspace_id=user.workspace_id)
+        return server.id
+
+    def test_rejects_unknown_server_without_contacting_the_agent(self):
+        async def scenario():
+            user = await self._amake_user()
+            with patch("servers.agent_registry.send_command", new=AsyncMock()) as mocked:
+                communicator = make_communicator(uuid4(), "web_1", user)
+                connected, code = await communicator.connect()
+                assert connected is False
+                assert code == 4404
+                mocked.assert_not_called()
+
+        async_to_sync(scenario)()

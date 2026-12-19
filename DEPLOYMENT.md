@@ -35,14 +35,31 @@ install command it shows on the machine you want to manage.
 The stack refuses to start with a missing or default secret, `DEBUG` on, or without
 a public `https://` URL, rather than running insecurely.
 
-### Users
+### Users and workspaces
 
-`createsuperuser` makes the first **admin**. After that, manage accounts in the app:
-**Users** (admins only) to add people, set their role (`admin` or read-only `viewer`),
-reset a password or a lost two-factor device, and deactivate or delete accounts.
+SiteOps is multi-tenant. Every account belongs to exactly one **workspace**, and
+workspaces are completely separate: servers, sites, metrics, alerts, push
+notifications, the audit log, terminal recordings and users of one workspace are
+invisible to every other.
+
+**Sign-up is open by default**: anyone who can reach the site can create their own
+workspace (and becomes its admin) from the sign-up page, limited to
+`SITEOPS_SIGNUP_THROTTLE` (default `5/hour`) per client IP. No e-mail verification
+is done. To run a private instance, set `SITEOPS_ALLOW_SIGNUP=false` in `.env` and
+restart the backend; existing workspaces and users keep working.
+
+`createsuperuser` makes an **admin** in the oldest workspace (on an install upgraded
+from a single-tenant version, that is `theangaarlabs`, which holds all the data that
+existed before; on a brand-new install it is the empty `theangaarlabs` workspace
+created by the migrations). The Django admin (`/admin/`) shows every workspace and is
+for superusers only. After that, manage accounts in the app:
+**Users** (admins only) to add people to *your* workspace, set their role (`admin` or
+read-only `viewer`), reset a password or a lost two-factor device, and deactivate or
+delete accounts. Usernames are global (and case-insensitive), so a name taken in one
+workspace can't be used in another.
 Everyone sets their own password and two-factor authentication under **Settings**.
 Every admin should turn two-factor on: an admin session can open a root shell on
-every managed server.
+every server of the workspace.
 
 ### Adding a server that is already in use
 
@@ -103,6 +120,10 @@ The CI/CD pipeline runs the same script over SSH; see [CICD.md](CICD.md).
 Database migrations run automatically when `backend` starts. Agents reconnect on
 their own within a minute.
 
+Upgrading from a single-tenant version moves every existing user, server, alert,
+audit entry and terminal recording into one workspace named `theangaarlabs`
+(an admin of it can rename it). Nothing else changes for existing users.
+
 ## Backups
 
 Everything worth keeping is in Postgres (servers, sites, audit log, terminal
@@ -152,6 +173,9 @@ database, so a restore brings every enrolled server back without re-installing.
 | `METRICS_RETENTION_DAYS` | `7` | Metric history kept |
 | `SITEOPS_SESSION_HOURS` | `72` | Login session lifetime |
 | `SITEOPS_AUTH_THROTTLE` | `20/min` | Rate limit on login, re-auth and 2FA verify |
+| `SITEOPS_ALLOW_SIGNUP` | `true` | Public sign-up (anyone can create a workspace); `false` closes it |
+| `SITEOPS_SIGNUP_THROTTLE` | `5/hour` | Sign-up attempts per client IP (rejected attempts count too) |
+| `SITEOPS_ALLOW_PRIVATE_CHECKS` | `false` | Let website and certificate checks reach private/loopback addresses. Keep `false` while sign-up is open: otherwise any workspace can make SiteOps probe its own network |
 | `SITEOPS_LOG_LEVEL` | `INFO` | Log verbosity |
 
 `SITEOPS_SESSION_HOURS` and `SITEOPS_AUTH_THROTTLE` are not passed through by default; add them under `x-backend.environment` in

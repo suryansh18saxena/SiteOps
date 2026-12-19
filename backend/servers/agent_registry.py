@@ -13,6 +13,7 @@ Message envelope (both directions), see CONTRACTS.md for the full schema:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from typing import Protocol
 
@@ -25,7 +26,20 @@ class AgentConnection(Protocol):
 
 
 _connections: dict[str, AgentConnection] = {}
-_pending: dict[str, asyncio.Future] = {}
+# request_id -> (server_id the command went to, future). A reply only counts when it
+# comes from that same server's agent: agents are run by (untrusted) tenants.
+_pending: dict[str, tuple[str, asyncio.Future]] = {}
+
+
+def terminal_group(server_id, session_id) -> str:
+    """Channel-layer group for one terminal session's output, bound to its server.
+
+    Both ``servers.AgentConsumer`` (sender) and ``terminal.TerminalConsumer`` (listener)
+    use this, so an agent can only ever feed terminal sessions on its own server, never
+    another workspace's, even if it learned or guessed a foreign session id.
+    """
+    digest = hashlib.sha256(f"{server_id}:{session_id}".encode()).hexdigest()[:40]
+    return f"terminal_{digest}"
 
 
 def register(server_id: str, connection: AgentConnection) -> None:
@@ -45,9 +59,16 @@ def get_connection(server_id: str) -> AgentConnection | None:
 
 
 def resolve_command_result(server_id: str, request_id: str, result: dict) -> None:
-    """Called by the servers WS consumer when an agent sends back a command_result."""
-    future = _pending.pop(request_id, None)
-    if future and not future.done():
+    """Called by the servers WS consumer when an agent sends back a command_result.
+
+    Ignored unless ``server_id`` is the server the command was sent to.
+    """
+    entry = _pending.get(request_id)
+    if entry is None or entry[0] != str(server_id):
+        return
+    _pending.pop(request_id, None)
+    future = entry[1]
+    if not future.done():
         future.set_result(result)
 
 
@@ -63,7 +84,7 @@ async def send_command(server_id: str, command_type: str, payload: dict | None =
 
     request_id = str(uuid.uuid4())
     future: asyncio.Future = asyncio.get_event_loop().create_future()
-    _pending[request_id] = future
+    _pending[request_id] = (str(server_id), future)
 
     await connection.send_json({"type": command_type, "request_id": request_id, "payload": payload or {}})
 

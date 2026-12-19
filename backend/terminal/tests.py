@@ -18,6 +18,7 @@ from django.utils import timezone
 from model_bakery import baker
 from rest_framework.test import APIClient
 
+from servers.agent_registry import terminal_group
 from terminal.models import TerminalSession
 from terminal.routing import websocket_urlpatterns
 
@@ -187,13 +188,14 @@ def test_terminal_data_is_forwarded_and_appended_to_recording(server, admin):
             # Exactly what servers.AgentConsumer does with a terminal_data message.
             for chunk in ("root@web-1:~# ", "ls\r\n", "file.txt\r\n"):
                 await layer.group_send(
-                    "terminal_sess-1", {"type": "terminal.data", "session_id": "sess-1", "data": chunk}
+                    terminal_group(server.id, "sess-1"),
+                    {"type": "terminal.data", "session_id": "sess-1", "data": chunk},
                 )
                 assert await comm.receive_json_from() == {"type": "output", "data": chunk}
 
             # Another session's group is not ours.
             await layer.group_send(
-                "terminal_other", {"type": "terminal.data", "session_id": "other", "data": "nope"}
+                terminal_group(server.id, "other"), {"type": "terminal.data", "session_id": "other", "data": "nope"}
             )
             assert await comm.receive_nothing(timeout=0.1)
 
@@ -286,7 +288,8 @@ def test_terminal_refused_when_audit_logging_fails(server, admin):
 def test_unknown_server_is_refused(admin):
     async def body():
         with patched() as (send, _):
-            comm = communicator(baker.prepare("servers.Server"), admin)
+            # workspace=None: an unsaved server that exists nowhere (no DB access from async code).
+            comm = communicator(baker.prepare("servers.Server", workspace=None), admin)
             assert (await comm.connect())[0]
             assert (await comm.receive_json_from())["type"] == "error"
             send.assert_not_called()
@@ -338,7 +341,7 @@ def test_shell_exit_from_agent_ends_the_session(server, admin):
         with patched() as (send, _):
             comm = await open_ready(server, admin)
             await get_channel_layer().group_send(
-                "terminal_sess-1",
+                terminal_group(server.id, "sess-1"),
                 {"type": "terminal.data", "session_id": "sess-1", "data": "", "closed": True, "exit_code": 0},
             )
             assert await comm.receive_json_from() == {"type": "exit", "exit_code": 0}

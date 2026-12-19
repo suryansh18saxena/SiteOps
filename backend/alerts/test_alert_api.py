@@ -18,7 +18,7 @@ pytestmark = pytest.mark.django_db
 
 @pytest.fixture(autouse=True)
 def pushes():
-    with mock.patch("alerts.services.notify_all") as new, mock.patch("alerts.services.notify_recovered") as recovered:
+    with mock.patch("alerts.services.notify_new_alert") as new, mock.patch("alerts.services.notify_recovered") as recovered:
         yield new, recovered
 
 

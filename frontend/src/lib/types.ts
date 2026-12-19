@@ -1,5 +1,10 @@
 export type Role = "admin" | "viewer";
 
+export interface Workspace {
+  id: number;
+  name: string;
+}
+
 export interface Me {
   id: number;
   username: string;
@@ -9,6 +14,7 @@ export interface Me {
   last_login: string | null;
   date_joined: string;
   two_factor_enabled: boolean;
+  workspace: Workspace | null;
 }
 
 export type UserAccount = Me;

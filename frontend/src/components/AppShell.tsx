@@ -158,6 +158,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
               {me.role === "admin" ? <ShieldCheck className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
               Signed in as <span className="text-fg">{me.username}</span>
             </span>
+            {me.workspace && <span className="mt-1 block truncate">Workspace: {me.workspace.name}</span>}
           </div>
           <div className="lg:hidden">
             {secondary.map(({ href, label, icon: Icon }) => (
@@ -195,6 +196,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
         <div className="flex h-14 items-center px-4">
           <Logo />
         </div>
+        {me.workspace && (
+          <div className="mx-4 mb-2 truncate rounded-lg border border-line px-2.5 py-1.5 text-xs text-fg-2" title="Workspace">
+            {me.workspace.name}
+          </div>
+        )}
         <nav className="flex-1 space-y-0.5 px-2 py-2" aria-label="Main">
           {nav.map(({ href, label, icon: Icon }) => (
             <Link

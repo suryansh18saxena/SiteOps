@@ -205,11 +205,17 @@ CELERY_BEAT_SCHEDULE = {
 # deleted hourly by servers.tasks.prune_metric_samples.
 METRICS_RETENTION_DAYS = int(os.environ.get("METRICS_RETENTION_DAYS", "7"))
 
+# Website and certificate checks refuse domains that resolve to private, loopback or
+# other non-public addresses, so tenants can't use them to probe this host's network.
+# Set to true only on a single-team install that monitors internal sites.
+SITEOPS_ALLOW_PRIVATE_CHECKS = _env_bool("SITEOPS_ALLOW_PRIVATE_CHECKS", False)
+
 AUTH_USER_MODEL = "accounts.User"
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework.authentication.SessionAuthentication",
+        # Session auth + CSRF; a non-superuser without a workspace counts as logged out.
+        "accounts.authentication.WorkspaceSessionAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
@@ -220,14 +226,20 @@ REST_FRAMEWORK = {
         *(["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
     ],
     # Scoped throttles, applied by the views that name a scope (accounts: login, reauth,
-    # 2FA verify). Keyed by user id, or client IP when anonymous.
+    # 2FA verify). Keyed by user id, or client IP when anonymous. `signup` is always
+    # keyed by client IP (accounts.views.SignupRateThrottle).
     "DEFAULT_THROTTLE_RATES": {
         "auth": os.environ.get("SITEOPS_AUTH_THROTTLE", "20/min"),
+        "signup": os.environ.get("SITEOPS_SIGNUP_THROTTLE", "5/hour"),
     },
     # Reverse proxies in front of the app: the client IP is the last X-Forwarded-For
     # entry added by our own proxy. 0 = ignore the header (direct connections).
     "NUM_PROXIES": int(os.environ.get("SITEOPS_NUM_PROXIES", "1" if PRODUCTION else "0")),
 }
+
+# Public sign-up: anyone can create their own workspace and become its admin
+# (POST /api/accounts/signup/). Set false to close it; existing users are unaffected.
+SITEOPS_ALLOW_SIGNUP = _env_bool("SITEOPS_ALLOW_SIGNUP", True)
 
 # django-axes
 AXES_FAILURE_LIMIT = 5

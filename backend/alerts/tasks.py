@@ -3,6 +3,10 @@
 Each task opens an `Alert` (and pushes a notification) the first time a
 condition is seen, stays quiet while it persists, and resolves the alert once
 it clears. Each returns the list of alert keys currently flagged.
+
+The checks run across every workspace's servers, but never mix them: an alert
+belongs to its server's workspace, de-duplication is per (workspace, kind, key),
+and notifications go only to that workspace's push subscriptions.
 """
 from __future__ import annotations
 
@@ -44,40 +48,55 @@ def _setting(name: str):
     return getattr(settings, name, DEFAULTS[name])
 
 
-def _open_alert(
-    kind: str, key: str, title: str, message: str, server: Server | None = None, site: Site | None = None
-) -> bool:
-    """Open an alert unless one is already open for (kind, key). Notifies only
-    when newly opened. Returns True if a new alert was created."""
-    if Alert.objects.filter(kind=kind, key=key, resolved_at__isnull=True).exists():
+def _open_alert(kind: str, key: str, title: str, message: str, server: Server, site: Site | None = None) -> bool:
+    """Open an alert in the server's workspace unless one is already open there for
+    (kind, key). Notifies that workspace only, and only when newly opened. Returns True
+    if a new alert was created."""
+    workspace_id = server.workspace_id
+    if Alert.objects.filter(workspace_id=workspace_id, kind=kind, key=key, resolved_at__isnull=True).exists():
         return False
     try:
         with transaction.atomic():
-            Alert.objects.create(kind=kind, key=key, server=server, site=site, title=title, message=message)
+            alert = Alert.objects.create(
+                workspace_id=workspace_id, kind=kind, key=key, server=server, site=site, title=title, message=message
+            )
     except IntegrityError:  # another worker opened it concurrently
         return False
-    logger.warning("ALERT %s: %s — %s", kind, title, message)
-    services.notify_all(title, message)
+    logger.warning("ALERT %s (workspace %s): %s — %s", kind, workspace_id, title, message)
+    services.notify_new_alert(alert)
     return True
 
 
-def _resolve_cleared(kind: str, still_flagged: list[str], quiet_keys=()) -> int:
+def _resolve_cleared(kind: str, still_flagged, quiet_keys=()) -> int:
     """Resolve open alerts of `kind` whose condition is no longer flagged, and send a
-    "resolved" notification for each (except keys in `quiet_keys`)."""
-    cleared = list(
-        Alert.objects.filter(kind=kind, resolved_at__isnull=True).exclude(key__in=still_flagged)
-    )
+    "resolved" notification (to the alert's own workspace) for each, except those in
+    `quiet_keys`.
+
+    `still_flagged` and `quiet_keys` hold (workspace_id, key) pairs: the same key (e.g.
+    a hostname) can be flagged in one workspace and clear in another.
+    """
+    flagged = set(still_flagged)
+    quiet = set(quiet_keys)
+    cleared = [
+        alert
+        for alert in Alert.objects.filter(kind=kind, resolved_at__isnull=True)
+        if (alert.workspace_id, alert.key) not in flagged
+    ]
     if not cleared:
         return 0
     now = timezone.now()
     Alert.objects.filter(pk__in=[alert.pk for alert in cleared]).update(resolved_at=now)
     if _setting("ALERTS_NOTIFY_RECOVERY"):
         for alert in cleared:
-            if alert.key in quiet_keys:
+            if (alert.workspace_id, alert.key) in quiet:
                 continue
             minutes = max(1, int((now - alert.created_at).total_seconds() // 60))
-            services.notify_recovered(f"Resolved: {alert.title}", f"Cleared after {minutes} min.")
+            services.notify_recovered(alert, f"Cleared after {minutes} min.")
     return len(cleared)
+
+
+def _keys(pairs) -> list[str]:
+    return [key for _workspace_id, key in pairs]
 
 
 @shared_task
@@ -105,17 +124,22 @@ def check_server_health() -> list[str]:
             pk=server.pk, status=Server.Status.ONLINE, last_seen_at__lt=cutoff
         ).update(status=Server.Status.OFFLINE)
 
-    recovered = Server.objects.filter(status=Server.Status.ONLINE, last_seen_at__gte=cutoff)
+    recovered = {
+        str(pk)
+        for pk in Server.objects.filter(status=Server.Status.ONLINE, last_seen_at__gte=cutoff).values_list(
+            "pk", flat=True
+        )
+    }
     still_flagged = [
-        key
-        for key in Alert.objects.filter(
+        (workspace_id, key)
+        for workspace_id, key in Alert.objects.filter(
             kind=Alert.Kind.SERVER_STALE, resolved_at__isnull=True
-        ).values_list("key", flat=True)
-        if key not in {str(pk) for pk in recovered.values_list("pk", flat=True)}
+        ).values_list("workspace_id", "key")
+        if key not in recovered
     ]
     # Alerts for servers that were removed cascade away with the server.
     _resolve_cleared(Alert.Kind.SERVER_STALE, still_flagged)
-    return still_flagged
+    return _keys(still_flagged)
 
 
 @shared_task
@@ -126,23 +150,31 @@ def check_ssl_expiry() -> list[str]:
     """
     warn_within = timedelta(days=_setting("ALERTS_SSL_EXPIRY_DAYS"))
     now = timezone.now()
+    # (workspace_id, hostname): two workspaces may serve the same hostname, and each
+    # gets its own alert. The certificate itself is fetched once per hostname.
     flagged = []
     unchecked = []
+    seen = set()
+    expiry_by_hostname = {}
     skipped = 0
     for site in Site.objects.filter(status=Site.Status.ACTIVE).select_related("server"):
         hostname = services.get_site_hostname(site)
         if not hostname:
             skipped += 1
             continue
-        if hostname in flagged or hostname in unchecked:
+        pair = (site.server.workspace_id, hostname)
+        if pair in seen:
             continue
-        expires_at = services.get_certificate_expiry(hostname)
+        seen.add(pair)
+        if hostname not in expiry_by_hostname:
+            expiry_by_hostname[hostname] = services.get_certificate_expiry(hostname)
+        expires_at = expiry_by_hostname[hostname]
         if expires_at is None:
             # Unknown, not healthy: keep any existing alert open rather than resolving it.
-            unchecked.append(hostname)
+            unchecked.append(pair)
             continue
         if expires_at - now <= warn_within:
-            flagged.append(hostname)
+            flagged.append(pair)
             days_left = (expires_at - now).days
             state = "has expired" if expires_at <= now else f"expires in {days_left} day(s)"
             _open_alert(
@@ -156,7 +188,7 @@ def check_ssl_expiry() -> list[str]:
     if skipped:
         logger.debug("check_ssl_expiry: %d site(s) have no domain set", skipped)
     _resolve_cleared(Alert.Kind.SSL_EXPIRY, flagged + unchecked)
-    return flagged
+    return _keys(flagged)
 
 
 @shared_task
@@ -176,7 +208,7 @@ def check_resource_thresholds() -> list[str]:
             if value < threshold:
                 continue
             key = f"{server.id}:{metric}"
-            flagged.append(key)
+            flagged.append((server.workspace_id, key))
             label = METRIC_LABELS.get(metric, metric)
             _open_alert(
                 Alert.Kind.RESOURCE_THRESHOLD,
@@ -186,7 +218,7 @@ def check_resource_thresholds() -> list[str]:
                 server=server,
             )
     _resolve_cleared(Alert.Kind.RESOURCE_THRESHOLD, flagged)
-    return flagged
+    return _keys(flagged)
 
 
 @shared_task
@@ -207,7 +239,7 @@ def check_agent_disconnected() -> list[str]:
         key = str(server.id)
         if key in already_stale:
             continue
-        flagged.append(key)
+        flagged.append((server.workspace_id, key))
         last_seen = (
             f"last seen {server.last_seen_at:%Y-%m-%d %H:%M:%S} UTC"
             if server.last_seen_at
@@ -221,7 +253,7 @@ def check_agent_disconnected() -> list[str]:
             server=server,
         )
     _resolve_cleared(Alert.Kind.AGENT_DISCONNECTED, flagged)
-    return flagged
+    return _keys(flagged)
 
 
 @shared_task
@@ -238,10 +270,11 @@ def check_site_health() -> list[str]:
     down, unhealthy = [], []
     for site in sites:
         key = str(site.pk)
+        pair = (site.server.workspace_id, key)
         name = site.display_name or site.container_name
         if site.status == Site.Status.INACTIVE:
             if site.last_seen_at and site.last_seen_at >= recent:
-                down.append(key)
+                down.append(pair)
                 _open_alert(
                     Alert.Kind.SITE_DOWN,
                     key,
@@ -251,7 +284,7 @@ def check_site_health() -> list[str]:
                     site=site,
                 )
         elif site.health == "unhealthy":
-            unhealthy.append(key)
+            unhealthy.append(pair)
             _open_alert(
                 Alert.Kind.SITE_UNHEALTHY,
                 key,
@@ -263,31 +296,41 @@ def check_site_health() -> list[str]:
 
     # Sites on an offline server keep their alert open (state unknown, not recovered).
     unknown = [
-        str(pk) for pk in Site.objects.exclude(server__status=Server.Status.ONLINE).values_list("pk", flat=True)
+        (workspace_id, str(pk))
+        for workspace_id, pk in Site.objects.exclude(server__status=Server.Status.ONLINE).values_list(
+            "server__workspace_id", "pk"
+        )
     ]
     # A stopped container that simply aged out of the window did not "recover".
     running = {str(pk) for pk in sites.filter(status=Site.Status.ACTIVE).values_list("pk", flat=True)}
-    open_down = Alert.objects.filter(kind=Alert.Kind.SITE_DOWN, resolved_at__isnull=True).values_list("key", flat=True)
-    aged_out = [key for key in open_down if key not in running and key not in down]
+    open_down = Alert.objects.filter(kind=Alert.Kind.SITE_DOWN, resolved_at__isnull=True).values_list(
+        "workspace_id", "key"
+    )
+    aged_out = [pair for pair in open_down if pair[1] not in running and pair not in down]
     _resolve_cleared(Alert.Kind.SITE_DOWN, down + unknown, quiet_keys=aged_out)
     _resolve_cleared(Alert.Kind.SITE_UNHEALTHY, unhealthy + unknown)
-    return down + unhealthy
+    return _keys(down + unhealthy)
 
 
 @shared_task
 def check_site_http() -> list[str]:
-    """Flag sites whose public address (https://<domain>/) does not answer. Keys are hostnames."""
+    """Flag sites whose public address (https://<domain>/) does not answer. Keys are hostnames
+    (one alert per workspace serving that hostname; each hostname is fetched once)."""
     flagged = []
     seen = set()
+    reason_by_hostname = {}
     for site in Site.objects.filter(status=Site.Status.ACTIVE).exclude(domain="").select_related("server"):
         hostname = site.domain
-        if hostname in seen:
+        pair = (site.server.workspace_id, hostname)
+        if pair in seen:
             continue
-        seen.add(hostname)
-        reason = services.check_http(hostname)
+        seen.add(pair)
+        if hostname not in reason_by_hostname:
+            reason_by_hostname[hostname] = services.check_http(hostname)
+        reason = reason_by_hostname[hostname]
         if reason is None:
             continue
-        flagged.append(hostname)
+        flagged.append(pair)
         _open_alert(
             Alert.Kind.SITE_HTTP,
             hostname,
@@ -297,4 +340,4 @@ def check_site_http() -> list[str]:
             site=site,
         )
     _resolve_cleared(Alert.Kind.SITE_HTTP, flagged)
-    return flagged
+    return _keys(flagged)

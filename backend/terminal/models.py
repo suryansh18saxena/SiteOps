@@ -4,6 +4,12 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from accounts.tenancy import WorkspaceScopedQuerySet
+
+
+class TerminalSessionQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "workspace"
+
 
 class TerminalSession(models.Model):
     """One emergency raw-terminal session, recorded for audit.
@@ -19,6 +25,11 @@ class TerminalSession(models.Model):
         "servers.Server", on_delete=models.SET_NULL, null=True, blank=True, related_name="terminal_sessions"
     )
     server_name = models.CharField(max_length=100, blank=True, default="")
+    # The workspace of the server at the time (kept when the server is removed, like
+    # server_name). Set in save() from the server if omitted.
+    workspace = models.ForeignKey(
+        "accounts.Workspace", on_delete=models.SET_NULL, null=True, blank=True, related_name="terminal_sessions"
+    )
     opened_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="terminal_sessions"
     )
@@ -29,11 +40,18 @@ class TerminalSession(models.Model):
     closed_at = models.DateTimeField(null=True, blank=True)
     recording = models.TextField(blank=True, default="")
 
+    objects = TerminalSessionQuerySet.as_manager()
+
     class Meta:
         ordering = ["-opened_at"]
 
     def __str__(self) -> str:
         return f"terminal {self.session_id} on {self.server_id}"
+
+    def save(self, *args, **kwargs):
+        if self.workspace_id is None and self.server_id is not None:
+            self.workspace_id = self.server.workspace_id
+        super().save(*args, **kwargs)
 
     def append_output(self, data: str) -> None:
         """Append one chunk of PTY output to the recording (one cheap INSERT)."""

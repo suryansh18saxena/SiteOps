@@ -17,7 +17,7 @@ class AuditPagination(PageNumberPagination):
 
 
 class AuditLogListView(ListAPIView):
-    """GET /api/audit/ — admin-only, newest first, paginated.
+    """GET /api/audit/ — admin-only, the caller's workspace only, newest first, paginated.
 
     Response: ``{"count", "next", "previous", "results": [entry, ...]}``.
 
@@ -42,7 +42,7 @@ class AuditLogListView(ListAPIView):
         return None
 
     def get_queryset(self):
-        qs = AuditLogEntry.objects.all()
+        qs = AuditLogEntry.objects.for_user(self.request.user)
 
         server = self._param("server", "server_id")
         if server:

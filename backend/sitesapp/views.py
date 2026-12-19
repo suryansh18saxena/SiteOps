@@ -1,5 +1,4 @@
 from rest_framework.exceptions import ValidationError
-from django.shortcuts import get_object_or_404
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -9,6 +8,7 @@ from servers.models import Server
 
 from .models import Site, SiteMetricSample
 from accounts.permissions import IsAdminOrReadOnly
+from accounts.tenancy import scoped_or_404
 from audit.services import log_action
 
 from .serializers import ServerDashboardSerializer, SiteSerializer, SiteUpdateSerializer
@@ -17,12 +17,12 @@ from .serializers import ServerDashboardSerializer, SiteSerializer, SiteUpdateSe
 class DashboardView(APIView):
     """GET /api/sites/dashboard/
 
-    Every server with its status/last_seen_at/last_metrics and its sites, in
-    one response shaped for the fleet dashboard.
+    Every server of the caller's workspace with its status/last_seen_at/last_metrics
+    and its sites, in one response shaped for the fleet dashboard.
     """
 
     def get(self, request):
-        servers = Server.objects.all().prefetch_related("sites").order_by("name")
+        servers = Server.objects.for_user(request.user).prefetch_related("sites").order_by("name")
         data = ServerDashboardSerializer(servers, many=True).data
         return Response({"servers": data})
 
@@ -37,7 +37,8 @@ class SiteDetailView(APIView):
     permission_classes = [IsAdminOrReadOnly]
 
     def _site(self, site_id):
-        return get_object_or_404(Site.objects.select_related("server"), pk=site_id)
+        # Another workspace's site is a 404, exactly like an id that doesn't exist.
+        return scoped_or_404(Site.objects.select_related("server"), self.request.user, pk=site_id)
 
     def get(self, request, site_id):
         return Response(SiteSerializer(self._site(site_id)).data)
@@ -70,7 +71,8 @@ class SiteMetricsView(APIView):
     """GET /api/sites/metrics/?metric=<m>&range=<r>[&site=<id>]...
 
     Downsampled history of one container metric for the given sites (all ACTIVE
-    sites if no `site` param). See CONTRACTS.md "Metrics history & dashboards".
+    sites of the caller's workspace if no `site` param; other workspaces' ids are
+    simply absent). See CONTRACTS.md "Metrics history & dashboards".
     """
 
     permission_classes = [IsAuthenticated]
@@ -83,7 +85,8 @@ class SiteMetricsView(APIView):
                 raise ValidationError({"site": f"Invalid site id: {raw!r}."})
             ids.append(int(raw))
 
-        sites = Site.objects.filter(pk__in=ids) if ids else Site.objects.filter(status=Site.Status.ACTIVE)
+        sites = Site.objects.for_user(request.user)
+        sites = sites.filter(pk__in=ids) if ids else sites.filter(status=Site.Status.ACTIVE)
         owners = [
             (site_id, display_name or container_name)
             for site_id, display_name, container_name in sites.values_list("id", "display_name", "container_name")

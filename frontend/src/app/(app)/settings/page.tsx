@@ -2,13 +2,14 @@
 
 import { useState, type FormEvent } from "react";
 import { useSWRConfig } from "swr";
-import { BellRing, KeyRound, ShieldCheck, ShieldOff, UserRound } from "lucide-react";
+import { BellRing, Building2, KeyRound, ShieldCheck, ShieldOff, UserRound } from "lucide-react";
 import PushSubscribeButton from "@/components/PushSubscribeButton";
 import { useStepUp } from "@/components/StepUp";
 import { Button, Card, ErrorNote, Field, Input, PageHeader, StatusPill } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import { describeError, useMe } from "@/lib/hooks";
+import type { Me } from "@/lib/types";
 
 function Section({
   icon,
@@ -230,6 +231,71 @@ function TwoFactor({ enabled, onChange }: { enabled: boolean; onChange: () => Pr
   );
 }
 
+function WorkspaceForm({ me, onChange }: { me: Me; onChange: () => Promise<unknown> }) {
+  const current = me.workspace?.name ?? "";
+  const [name, setName] = useState(current);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const { run, modal } = useStepUp();
+
+  if (me.role !== "admin") {
+    return <p className="text-sm text-fg">{current || "—"}</p>;
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSaved(false);
+    setBusy(true);
+    try {
+      const res = await run(() =>
+        apiFetch("/api/accounts/workspace/", { method: "PATCH", body: JSON.stringify({ name: name.trim() }) }),
+      );
+      if (!res) return;
+      if (!res.ok) {
+        setError(await describeError(res));
+        return;
+      }
+      setSaved(true);
+      await onChange();
+    } catch {
+      setError("Can't reach SiteOps. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const unchanged = name.trim() === current || !name.trim();
+  return (
+    <form onSubmit={submit} className="space-y-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <div className="flex-1">
+          <Field label="Workspace name">
+            {(id) => (
+              <Input
+                id={id}
+                value={name}
+                maxLength={100}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setSaved(false);
+                }}
+              />
+            )}
+          </Field>
+        </div>
+        <Button type="submit" disabled={busy || unchanged}>
+          {busy ? "Saving…" : "Save name"}
+        </Button>
+      </div>
+      {error && <ErrorNote>{error}</ErrorNote>}
+      {saved && <SuccessNote>Workspace renamed.</SuccessNote>}
+      {modal}
+    </form>
+  );
+}
+
 export default function SettingsPage() {
   const { data: me } = useMe();
   const { mutate } = useSWRConfig();
@@ -253,6 +319,18 @@ export default function SettingsPage() {
               </div>
             ))}
           </dl>
+        </Section>
+
+        <Section
+          icon={<Building2 className="h-4 w-4" />}
+          title="Workspace"
+          description={
+            me.role === "admin"
+              ? "Your team's own space: its servers, sites, alerts and people are visible only here."
+              : "The team space you belong to. Only admins can rename it."
+          }
+        >
+          <WorkspaceForm me={me} onChange={() => mutate("/api/accounts/me/")} />
         </Section>
 
         <Section

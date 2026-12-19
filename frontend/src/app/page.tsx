@@ -12,8 +12,8 @@ export const metadata: Metadata = {
 
 const STEPS = [
   {
-    title: "Get your team in",
-    body: "An admin adds each person as an admin who can act, or a viewer who can only look.",
+    title: "Create your workspace",
+    body: "Sign up and you become its admin. Add your team as admins who can act, or viewers who can only look.",
   },
   {
     title: "Run one command on a server",
@@ -46,7 +46,7 @@ const SAFEGUARDS = [
   ["Password check before risky actions", "Restarts, rollbacks and terminals ask again if you signed in more than 5 minutes ago."],
   ["Agents only dial out", "Servers connect to SiteOps; nothing on them listens for incoming connections."],
   ["A fixed list of commands", "The agent runs only the actions SiteOps offers, and checks every container name it is given."],
-  ["Admins and viewers", "Viewers can watch everything but cannot change anything."],
+  ["One workspace per team", "Each workspace sees only its own servers, sites, alerts and people."],
   ["Every action on record", "Who did what, when and with what result, plus a recording of each terminal session."],
 ];
 
@@ -122,13 +122,18 @@ export default function LandingPage() {
               restart, redeploy or open a terminal from the browser.
             </p>
             <div className="mt-9 flex flex-wrap items-center gap-3">
-              <SignInButton size="lg" />
-              <a
-                href="#how-it-works"
+              <Link
+                href="/signup"
+                className="inline-flex h-11 items-center justify-center rounded-lg bg-accent px-5 text-[15px] font-medium text-white transition-colors hover:bg-accent-strong"
+              >
+                Create a workspace
+              </Link>
+              <Link
+                href="/login"
                 className="inline-flex h-11 items-center justify-center rounded-lg border border-line-strong px-5 text-[15px] font-medium text-fg transition-colors hover:bg-surface-2"
               >
-                How it works
-              </a>
+                Sign in
+              </Link>
             </div>
           </div>
           <ExampleServer />
@@ -137,7 +142,7 @@ export default function LandingPage() {
         <section id="how-it-works" className="scroll-mt-8 border-t border-line">
           <div className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
             <h2 className="max-w-2xl text-3xl font-semibold tracking-tight text-fg sm:text-4xl">
-              From a new server to live monitoring in a few minutes
+              From sign-up to your first live server in a few minutes
             </h2>
             <ol className="mt-12 grid gap-10 lg:grid-cols-3 lg:gap-8">
               {STEPS.map((step, i) => (
@@ -200,7 +205,12 @@ export default function LandingPage() {
             <h2 className="max-w-xl text-3xl font-semibold tracking-tight text-fg">
               Stop opening a laptop for a two-minute fix.
             </h2>
-            <SignInButton size="lg" />
+            <Link
+              href="/signup"
+              className="inline-flex h-11 items-center justify-center rounded-lg bg-accent px-5 text-[15px] font-medium text-white transition-colors hover:bg-accent-strong"
+            >
+              Create a workspace
+            </Link>
           </div>
         </section>
       </main>

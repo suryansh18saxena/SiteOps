@@ -13,7 +13,9 @@ Optional query string ``?cols=<n>&rows=<n>`` sets the initial PTY size.
 
 A connection that is not authenticated + admin + freshly re-authenticated is
 rejected during the handshake (never accepted). Close codes after accept:
-4404 unknown server, 4502 agent unreachable / refused, 4500 internal failure.
+4404 unknown server (also: a server of another workspace, indistinguishable from
+an id that doesn't exist; no command reaches its agent), 4502 agent unreachable /
+refused, 4500 internal failure.
 
 Nothing is executed on the control plane: the agent owns the PTY, and every
 byte goes through ``servers.agent_registry.send_command``.
@@ -71,7 +73,9 @@ class TerminalConsumer(AsyncJsonWebsocketConsumer):
 
         await self.accept()
 
-        if not await self._server_exists():
+        # Only a server in the user's own workspace; another workspace's is "unknown".
+        self.server = await self._get_server()
+        if self.server is None:
             await self._fail("Unknown server.", 4404)
             return
 
@@ -221,7 +225,8 @@ class TerminalConsumer(AsyncJsonWebsocketConsumer):
             return None
 
     async def _join(self, session_id: str):
-        self.group_name = f"terminal_{session_id}"
+        # Bound to this server (see servers.agent_registry.terminal_group).
+        self.group_name = agent_registry.terminal_group(self.server_id, session_id)
         await self.channel_layer.group_add(self.group_name, self.channel_name)
 
     async def _leave(self):
@@ -262,16 +267,17 @@ class TerminalConsumer(AsyncJsonWebsocketConsumer):
         )
 
     @database_sync_to_async
-    def _server_exists(self) -> bool:
-        return Server.objects.filter(pk=self.server_id).exists()
+    def _get_server(self) -> Server | None:
+        return Server.objects.for_user(self.user).filter(pk=self.server_id).first()
 
     @database_sync_to_async
     def _create_session(self, session_id: str) -> TerminalSession:
-        from servers.models import Server
-
-        name = Server.objects.filter(pk=self.server_id).values_list("name", flat=True).first() or ""
         return TerminalSession.objects.create(
-            server_id=self.server_id, server_name=name, opened_by=self.user, session_id=session_id
+            server=self.server,
+            server_name=self.server.name,
+            workspace_id=self.server.workspace_id,
+            opened_by=self.user,
+            session_id=session_id,
         )
 
     @database_sync_to_async

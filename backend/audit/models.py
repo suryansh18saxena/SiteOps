@@ -1,12 +1,16 @@
 from django.conf import settings
 from django.db import models
 
+from accounts.tenancy import WorkspaceScopedQuerySet
+
 
 class AppendOnlyError(RuntimeError):
     """Raised when code tries to update or delete an audit entry."""
 
 
-class AuditLogQuerySet(models.QuerySet):
+class AuditLogQuerySet(WorkspaceScopedQuerySet):
+    workspace_field = "workspace"
+
     def update(self, **kwargs):
         raise AppendOnlyError("Audit log entries are append-only and cannot be updated.")
 
@@ -30,6 +34,11 @@ class AuditLogEntry(models.Model):
         on_delete=models.SET_NULL,
         related_name="audit_entries",
         help_text="User who performed the action; null for system events.",
+    )
+    # Whose audit log this is: the actor's workspace, else the server's/site's. Null for
+    # events that belong to no workspace (e.g. a failed login for an unknown username).
+    workspace = models.ForeignKey(
+        "accounts.Workspace", on_delete=models.SET_NULL, null=True, blank=True, related_name="audit_entries"
     )
     # Snapshot of the username so the entry stays readable if the user is removed.
     actor_username = models.CharField(max_length=150, blank=True, default="")

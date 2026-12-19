@@ -23,10 +23,12 @@ import json
 import logging
 import re
 
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
 from accounts.permissions import origin_allowed
 from servers import agent_registry
+from servers.models import Server
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,10 @@ def _normalize_lines(value) -> list[str]:
 class LogConsumer(AsyncWebsocketConsumer):
     """ws/logs/<uuid:server_id>/<container_name>/
 
-    Tails and searches the logs of one container on one server.
+    Tails and searches the logs of one container on one server of the user's own
+    workspace. Any other server id (unknown, or another workspace's) is rejected with
+    close code 4404 before the handshake completes: nothing is sent to its agent and
+    the socket never joins its log group.
     """
 
     async def connect(self):
@@ -69,6 +74,9 @@ class LogConsumer(AsyncWebsocketConsumer):
         self.container = str(self.scope["url_route"]["kwargs"]["container_name"])
         if not _CONTAINER_RE.match(self.container):
             await self.close(code=4400)
+            return
+        if not await self._server_visible(user):
+            await self.close(code=4404)
             return
         self.group_name = f"logs_{self.server_id}"
 
@@ -194,6 +202,10 @@ class LogConsumer(AsyncWebsocketConsumer):
         )
 
     # --- helpers ------------------------------------------------------------
+
+    @database_sync_to_async
+    def _server_visible(self, user) -> bool:
+        return Server.objects.for_user(user).filter(pk=self.server_id).exists()
 
     async def send_json(self, content: dict):
         await self.send(text_data=json.dumps(content))
