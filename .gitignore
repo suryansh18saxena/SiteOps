@@ -21,3 +21,5 @@ frontend/tsconfig.tsbuildinfo
 deploy/history.log
 deploy/.deploy.lock
 backups/
+
+expo/
